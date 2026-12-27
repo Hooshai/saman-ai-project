@@ -1,0 +1,126 @@
+name: Quiz Guidelines
+"on":
+  workflow_dispatch:
+    inputs:
+      topic:
+        description: "موضوع آزمون"
+        required: true
+        default: "clay coating"
+      count:
+        description: "تعداد سوال"
+        required: false
+        default: "5"
+      output_dir:
+        description: "پوشه خروجی در Drive"
+        required: false
+        default: "openwebui/results/پروفسور خرمالی/guidelines/quiz"
+jobs:
+  quiz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Setup rclone
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONFIG_CONTENT }}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          if "[gdrive1]" in decoded or "type = drive" in decoded:
+              open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded)
+              print("DECODED_BASE64: yes")
+          else:
+              open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(raw)
+              print("RAW_PLAIN: yes")
+          DEC
+          rclone listremotes
+
+      - name: Download guidelines labels
+        run: |
+          mkdir -p work/quiz
+          rclone copyto "gdrive1:openwebui/results/پروفسور خرمالی/guidelines/guidelines-images-labeled.json" work/quiz/guidelines-images-labeled.json --progress
+
+      - name: Generate quiz
+        env:
+          TOPIC: ${{ github.event.inputs.topic }}
+          COUNT: ${{ github.event.inputs.count }}
+        run: |
+          python3 - << 'PY'
+          import os, json, re, sys, traceback
+
+          def log(*a):
+              print(*a, flush=True)
+
+          try:
+              topic = os.environ["TOPIC"].strip().lower()
+              count = int(os.environ.get("COUNT", "5") or 5)
+              if not topic:
+                  raise RuntimeError("Empty topic")
+
+              with open("work/quiz/guidelines-images-labeled.json", "r", encoding="utf-8") as f:
+                  data = json.load(f)
+              items = data.get("items", [])
+              log("total items:", len(items))
+
+              q_tokens = [t for t in re.split(r"\s+", topic) if t]
+              candidates = []
+              for it in items:
+                  caption = (it.get("caption") or "").lower()
+                  score = sum(1 for t in q_tokens if t in caption)
+                  if score > 0:
+                      candidates.append((score, it))
+
+              candidates.sort(key=lambda x: x[0], reverse=True)
+              selected = [it for _, it in candidates[:count]]
+              log("selected:", len(selected))
+
+              quiz_items = []
+              for it in selected:
+                  quiz_items.append({
+                      "chapter": it.get("chapter"),
+                      "chapter_title": it.get("chapter_title"),
+                      "photo_no": it.get("photo_no"),
+                      "file": it.get("file"),
+                      "caption": it.get("caption"),
+                  })
+
+              os.makedirs("work/quiz_out", exist_ok=True)
+              with open("work/quiz_out/quiz.json", "w", encoding="utf-8") as f:
+                  json.dump({"topic": topic, "count": len(quiz_items), "items": quiz_items}, f, ensure_ascii=False, indent=2)
+
+              lines = []
+              lines.append(f"Quiz: {topic}")
+              lines.append(f"Items: {len(quiz_items)}")
+              lines.append("=" * 60)
+              for i, q in enumerate(quiz_items, 1):
+                  lines.append(f"Q{i}: Chapter {q['chapter']} - Photo {q['photo_no']}")
+                  lines.append(f"  File: {q['file']}")
+                  lines.append(f"  Answer: {q['caption']}")
+                  lines.append("")
+              with open("work/quiz_out/quiz.txt", "w", encoding="utf-8") as f:
+                  f.write("\n".join(lines))
+              log("DONE_QUIZ items:", len(quiz_items))
+          except Exception as e:
+              log("FATAL:", repr(e))
+              traceback.print_exc()
+              sys.exit(1)
+          PY
+
+      - name: Upload results
+        if: always()
+        env:
+          OUT_FOLDER: ${{ github.event.inputs.output_dir }}
+        run: |
+          rclone copy work/quiz_out "gdrive1:${OUT_FOLDER}/" --progress || true
+          echo "=== Uploaded ==="
+          rclone ls "gdrive1:${OUT_FOLDER}/" | tail -10 || true
