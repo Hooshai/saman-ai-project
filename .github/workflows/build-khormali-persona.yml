@@ -51,7 +51,7 @@ jobs:
           rclone copy "$BASE/pdf-pages-analysis" work/persona_src/pdf-pages-analysis/ --progress || true
           rclone copy "$BASE/epub-analysis" work/persona_src/epub-analysis/ --progress || true
           rclone copy "$BASE/ارائه دکتر خرمالی" work/persona_src/lecture/ --progress || true
-          rclone copy "$BASE/khormali-openalex" work/persona_src/openalex/ --progress || true
+          rclone copyto "gdrive1:openwebui/results/khormali-openalex/khormali-articles.json" work/persona_src/openalex/khormali-articles.json --progress || true
           rclone copy "$BASE/ugr-micromorph" work/persona_src/ugr/ --progress || true
           rclone copy "$BASE/ugr-micromorph/analysis" work/persona_src/ugr-analysis/ --progress || true
           rclone copy "$BASE/guidelines" work/persona_src/guidelines/ --progress || true
