@@ -1,0 +1,55 @@
+name: Show Image
+"on":
+  workflow_dispatch:
+    inputs:
+      file:
+        description: "مسیر تصویر در Drive (نسبت به پروفسور خرمالی)"
+        required: true
+        default: "guidelines/photos/chpt_08/full_size/photo08001.jpg"
+      output_dir:
+        description: "پوشه خروجی در Drive"
+        required: false
+        default: "openwebui/results/پروفسور خرمالی/show-image"
+jobs:
+  show:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup rclone
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONFIG_CONTENT }}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          if "[gdrive1]" in decoded or "type = drive" in decoded:
+              open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded)
+              print("DECODED_BASE64: yes")
+          else:
+              open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(raw)
+              print("RAW_PLAIN: yes")
+          DEC
+          rclone listremotes
+
+      - name: Copy image to public folder
+        env:
+          FILE: ${{ github.event.inputs.file }}
+        run: |
+          mkdir -p work/show
+          echo "Source: $FILE"
+          rclone copyto "gdrive1:openwebui/results/پروفسور خرمالی/$FILE" "work/show/$(basename "$FILE")" --progress || true
+          ls -la work/show/
+
+      - name: Upload to show-image folder
+        if: always()
+        env:
+          OUT_FOLDER: ${{ github.event.inputs.output_dir }}
+        run: |
+          rclone copy work/show "gdrive1:${OUT_FOLDER}/" --progress || true
+          echo "=== Uploaded ==="
+          rclone ls "gdrive1:${OUT_FOLDER}/" | tail -10 || true
