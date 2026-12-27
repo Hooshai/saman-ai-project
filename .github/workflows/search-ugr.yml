@@ -1,0 +1,160 @@
+name: Search UGR
+"on":
+  workflow_dispatch:
+    inputs:
+      query:
+        description: "عبارت جستجو"
+        required: true
+        default: "b-fabric"
+      max_results:
+        description: "حداکثر نتایج"
+        required: false
+        default: "15"
+      output_dir:
+        description: "پوشه خروجی در Drive"
+        required: false
+        default: "openwebui/results/پروفسور خرمالی/ugr-micromorph/search"
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Setup rclone
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONFIG_CONTENT }}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          if "[gdrive1]" in decoded or "type = drive" in decoded:
+              open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded)
+              print("DECODED_BASE64: yes")
+          else:
+              open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(raw)
+              print("RAW_PLAIN: yes")
+          DEC
+          rclone listremotes
+
+      - name: Download UGR texts and image analysis
+        run: |
+          mkdir -p work/ugr_search
+          BASE="gdrive1:openwebui/results/پروفسور خرمالی/ugr-micromorph"
+          rclone copy "$BASE/" work/ugr_search/texts/ --include "*.txt" --progress || true
+          rclone copyto "$BASE/analysis/ugr-images.json" work/ugr_search/ugr-images.json --progress || true
+          echo "=== FILES ==="
+          find work/ugr_search -type f | wc -l
+
+      - name: Search
+        env:
+          QUERY: ${{ github.event.inputs.query }}
+          MAX_RESULTS: ${{ github.event.inputs.max_results }}
+        run: |
+          python3 - << 'PY'
+          import os, json, re, sys, traceback, glob
+
+          def log(*a):
+              print(*a, flush=True)
+
+          try:
+              query = os.environ["QUERY"].strip().lower()
+              max_results = int(os.environ.get("MAX_RESULTS", "15") or 15)
+              if not query:
+                  raise RuntimeError("Empty query")
+
+              q_tokens = [t for t in re.split(r"\s+", query) if t]
+
+              # 1) search in UGR text pages
+              text_results = []
+              for fp in sorted(glob.glob("work/ugr_search/texts/*.txt")):
+                  with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                      txt = f.read()
+                  low = txt.lower()
+                  score = sum(1 for t in q_tokens if t in low)
+                  if score > 0:
+                      # find matching lines
+                      snippet = ""
+                      lines = txt.splitlines()
+                      for line in lines:
+                          if any(t in line.lower() for t in q_tokens):
+                              snippet = line.strip()[:400]
+                              break
+                      text_results.append({
+                          "type": "text",
+                          "file": os.path.basename(fp),
+                          "score": score,
+                          "snippet": snippet,
+                      })
+
+              # 2) search in image descriptions
+              img_results = []
+              img_json = "work/ugr_search/ugr-images.json"
+              if os.path.exists(img_json):
+                  with open(img_json, "r", encoding="utf-8") as f:
+                      d = json.load(f)
+                  for it in d.get("images", []):
+                      desc = (it.get("description") or "").lower()
+                      score = sum(1 for t in q_tokens if t in desc)
+                      if score > 0:
+                          img_results.append({
+                              "type": "image",
+                              "file": it.get("file"),
+                              "page": it.get("page"),
+                              "label": it.get("label"),
+                              "score": score,
+                              "description": (it.get("description") or "")[:800],
+                          })
+
+              text_results.sort(key=lambda x: x["score"], reverse=True)
+              img_results.sort(key=lambda x: x["score"], reverse=True)
+              text_results = text_results[:max_results]
+              img_results = img_results[:max_results]
+
+              os.makedirs("work/search_out", exist_ok=True)
+              with open("work/search_out/search-results.json", "w", encoding="utf-8") as f:
+                  json.dump({
+                      "query": query,
+                      "text_results": text_results,
+                      "image_results": img_results,
+                  }, f, ensure_ascii=False, indent=2)
+
+              lines = []
+              lines.append(f"Search: {query}")
+              lines.append(f"Text results: {len(text_results)} | Image results: {len(img_results)}")
+              lines.append("=" * 60)
+              lines.append("--- TEXT ---")
+              for i, r in enumerate(text_results, 1):
+                  lines.append(f"[{i}] {r['file']} | score {r['score']}")
+                  lines.append(f"    {r['snippet']}")
+                  lines.append("")
+              lines.append("--- IMAGES ---")
+              for i, r in enumerate(img_results, 1):
+                  lines.append(f"[{i}] {r['file']} | page {r.get('page')} | label {r.get('label')} | score {r['score']}")
+                  lines.append(f"    {r['description'][:300]}")
+                  lines.append("")
+              with open("work/search_out/search-results.txt", "w", encoding="utf-8") as f:
+                  f.write("\n".join(lines))
+              log("DONE_SEARCH text:", len(text_results), "| image:", len(img_results))
+          except Exception as e:
+              log("FATAL:", repr(e))
+              traceback.print_exc()
+              sys.exit(1)
+          PY
+
+      - name: Upload results
+        if: always()
+        env:
+          OUT_FOLDER: ${{ github.event.inputs.output_dir }}
+        run: |
+          rclone copy work/search_out "gdrive1:${OUT_FOLDER}/" --progress || true
+          echo "=== Uploaded ==="
+          rclone ls "gdrive1:${OUT_FOLDER}/" | tail -10 || true
