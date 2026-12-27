@@ -13,7 +13,7 @@ name: Build Khormali Persona
 jobs:
   build-persona:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 
@@ -48,14 +48,14 @@ jobs:
         run: |
           mkdir -p work/persona_src
           BASE="gdrive1:openwebui/results/پروفسور خرمالی"
-          rclone copy "$BASE/pdf-pages-analysis" work/persona_src/pdf-pages-analysis/ --include "*.txt" --include "*-pages.json" --progress || true
-          rclone copy "$BASE/epub-analysis" work/persona_src/epub-analysis/ --include "book-text.txt" --include "book-images.json" --progress || true
-          rclone copy "$BASE/ارائه دکتر خرمالی" work/persona_src/lecture/ --include "*pedogenesis*" --include "*چک*" --progress || true
-          rclone copy "$BASE/khormali-openalex" work/persona_src/openalex/ --include "khormali-articles.json" --progress || true
-          rclone copy "$BASE/ugr-micromorph" work/persona_src/ugr/ --include "*.txt" --include "index.json" --progress || true
-          rclone copy "$BASE/ugr-micromorph/analysis" work/persona_src/ugr-analysis/ --include "ugr-images.json" --progress || true
-          rclone copy "$BASE/guidelines" work/persona_src/guidelines/ --include "guidelines-images-labeled.json" --include "*.html" --progress || true
-          rclone copy "$BASE/guidelines/html" work/persona_src/guidelines/html/ --include "*.html" --progress || true
+          rclone copy "$BASE/pdf-pages-analysis" work/persona_src/pdf-pages-analysis/ --progress || true
+          rclone copy "$BASE/epub-analysis" work/persona_src/epub-analysis/ --progress || true
+          rclone copy "$BASE/ارائه دکتر خرمالی" work/persona_src/lecture/ --progress || true
+          rclone copy "$BASE/khormali-openalex" work/persona_src/openalex/ --progress || true
+          rclone copy "$BASE/ugr-micromorph" work/persona_src/ugr/ --progress || true
+          rclone copy "$BASE/ugr-micromorph/analysis" work/persona_src/ugr-analysis/ --progress || true
+          rclone copy "$BASE/guidelines" work/persona_src/guidelines/ --progress || true
+          rclone copy "$BASE/guidelines/html" work/persona_src/guidelines/html/ --progress || true
           echo "=== DOWNLOADED ==="
           find work/persona_src -type f | wc -l
           du -sh work/persona_src
@@ -79,7 +79,7 @@ jobs:
               s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", s)
               return s
 
-          def read_text(path, max_chars=60000):
+          def read_text(path, max_chars=30000):
               if not os.path.exists(path):
                   return ""
               with open(path, "r", encoding="utf-8", errors="ignore") as f:
@@ -105,86 +105,87 @@ jobs:
 
               model_name = os.environ["GEMINI_MODEL"]
 
-              # collect sources
               src = "work/persona_src"
               pdf_texts = []
               for fp in sorted(glob.glob(src + "/pdf-pages-analysis/*/*.txt")):
                   pdf_texts.append(read_text(fp, 8000))
               pdf_all = "\n\n".join(pdf_texts)
 
-              epub_text = read_text(src + "/epub-analysis/book-text.txt", 60000)
-              epub_images = read_text(src + "/epub-analysis/book-images.json", 30000)
-
+              epub_text = read_text(src + "/epub-analysis/book-text.txt", 40000)
               lecture_text = ""
               for fp in sorted(glob.glob(src + "/lecture/*")):
-                  lecture_text += "\n\n" + read_text(fp, 15000)
+                  lecture_text += "\n\n" + read_text(fp, 12000)
 
-              openalex_text = read_text(src + "/openalex/khormali-articles.json", 40000)
-
+              openalex_text = read_text(src + "/openalex/khormali-articles.json", 30000)
               ugr_text = ""
               for fp in sorted(glob.glob(src + "/ugr/*.txt")):
-                  ugr_text += "\n\n" + read_text(fp, 4000)
-              ugr_images = read_text(src + "/ugr-analysis/ugr-images.json", 40000)
-
-              guidelines_labels = read_text(src + "/guidelines/guidelines-images-labeled.json", 40000)
+                  ugr_text += "\n\n" + read_text(fp, 3000)
+              ugr_images = read_text(src + "/ugr-analysis/ugr-images.json", 30000)
+              guidelines_labels = read_text(src + "/guidelines/guidelines-images-labeled.json", 30000)
               guidelines_html = ""
               for fp in sorted(glob.glob(src + "/guidelines/html/*.html")):
-                  guidelines_html += "\n\n" + read_text(fp, 6000)
+                  guidelines_html += "\n\n" + read_text(fp, 5000)
 
               log("pdf chars:", len(pdf_all), "| epub:", len(epub_text), "| lecture:", len(lecture_text))
               log("openalex:", len(openalex_text), "| ugr:", len(ugr_text), "| ugr_images:", len(ugr_images))
               log("guidelines_labels:", len(guidelines_labels), "| guidelines_html:", len(guidelines_html))
 
-              def ask_gemini(prompt, max_retries=3):
+              def ask_gemini(prompt, label, max_retries=6):
                   global key_index
                   for attempt in range(max_retries):
                       ki = configure_key()
                       try:
+                          log(f"  [{label}] attempt {attempt+1} key #{ki+1} prompt_len={len(prompt)}")
                           model = genai.GenerativeModel(model_name)
                           resp = model.generate_content(prompt)
-                          return resp.text or ""
+                          txt = resp.text or ""
+                          if txt.strip():
+                              return txt
+                          else:
+                              log(f"  [{label}] empty response, feedback:", str(getattr(resp, "prompt_feedback", ""))[:200])
                       except Exception as e:
                           msg = str(e)
-                          log(f"  gemini attempt {attempt+1} key #{ki+1} error:", msg[:200])
+                          log(f"  [{label}] attempt {attempt+1} key #{ki+1} error:", msg[:200])
                           key_index += 1
                           if "429" in msg or "quota" in msg.lower():
-                              time.sleep(15)
+                              time.sleep(30)
                           else:
                               time.sleep(5)
                   return ""
 
-              # Part 1: identity + expertise + methods
               part1 = ask_gemini(
                   "You are building a comprehensive SYSTEM PROMPT for an AI persona of Professor Farhad Khormali, "
                   "Professor of Pedology, Soil Science (micromorphology, clay mineralogy, pedogenesis, loess, calcareous/arid soils, WRB). "
                   "Based on the sources below, write in Persian a detailed persona section covering: identity, expertise, "
                   "methods (PPL/XPL, b-fabric, pedofeatures, clay coatings, micrite/sparite, OSL, magnetic susceptibility), "
                   "key vocabulary, and reasoning style. Be concise but complete.\n\n"
-                  "SOURCES:\n" + pdf_all[:30000] + "\n\n" + epub_text[:20000]
+                  "SOURCES:\n" + pdf_all[:20000] + "\n\n" + epub_text[:12000],
+                  "part1"
               )
 
-              # Part 2: references + critique style + teaching
               part2 = ask_gemini(
                   "Continue the persona. Based on the sources below, write in Persian: "
                   "(a) key references (Bullock et al. 1985, Stoops 2003/2018, Brewer 1964, Verrecchia & Trombino 2021, Khormali papers), "
                   "(b) critique style and scientific argumentation, "
                   "(c) teaching mode: how to ask questions, give feedback, cite image/chapter/page. "
                   "Be concise but complete.\n\n"
-                  "SOURCES:\n" + openalex_text[:25000] + "\n\n" + guidelines_labels[:15000] + "\n\n" + guidelines_html[:15000]
+                  "SOURCES:\n" + openalex_text[:15000] + "\n\n" + guidelines_labels[:15000] + "\n\n" + guidelines_html[:12000],
+                  "part2"
               )
 
-              # Part 3: UGR + lecture + checklist
               part3 = ask_gemini(
                   "Continue the persona. Based on UGR micromorph course, lecture transcript, and conference checklist, "
                   "write in Persian: terminology, chapter structure, and how the professor would explain concepts to a student. "
                   "Be concise.\n\n"
-                  "SOURCES:\n" + ugr_text[:20000] + "\n\n" + ugr_images[:10000] + "\n\n" + lecture_text[:15000]
+                  "SOURCES:\n" + ugr_text[:15000] + "\n\n" + ugr_images[:8000] + "\n\n" + lecture_text[:12000],
+                  "part3"
               )
 
-              persona = "\n\n".join([p for p in [part1, part2, part3] if p])
-              if not persona.strip():
-                  raise RuntimeError("Empty persona output")
+              parts = [p for p in [part1, part2, part3] if p and p.strip()]
+              if not parts:
+                  raise RuntimeError("429_EXHAUSTED: all Gemini calls failed")
 
+              persona = "\n\n".join(parts)
               os.makedirs("work/persona_out", exist_ok=True)
               with open("work/persona_out/khormali-persona.txt", "w", encoding="utf-8") as f:
                   f.write(persona)
@@ -223,6 +224,10 @@ jobs:
         env:
           OUT_FOLDER: ${{ github.event.inputs.output_dir }}
         run: |
-          rclone copy work/persona_out "gdrive1:${OUT_FOLDER}/" --progress || true
+          if [ -d work/persona_out ]; then
+            rclone copy work/persona_out "gdrive1:${OUT_FOLDER}/" --progress || true
+          else
+            echo "NO persona_out dir to upload"
+          fi
           echo "=== Uploaded ==="
           rclone ls "gdrive1:${OUT_FOLDER}/" | tail -20 || true
