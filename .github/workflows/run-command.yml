@@ -4,8 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       command:
-        description: 'دستور shell'
-        required: true
+        description: 'دستور shell (برای سازگاری قبلی)'
+        required: false
+        default: ''
+        type: string
+      command_b64:
+        description: 'دستور shell به‌صورت base64 (اولویت دارد)'
+        required: false
+        default: ''
         type: string
       approved:
         description: 'تأیید (APPROVE) - اختیاری'
@@ -38,9 +44,18 @@ jobs:
 
       - name: Run command
         id: run
+        env:
+          COMMAND: ${{ github.event.inputs.command }}
+          COMMAND_B64: ${{ github.event.inputs.command_b64 }}
         run: |
           set +e
-          CMD="${{ github.event.inputs.command }}"
+          export LANG=C.UTF-8
+          export LC_ALL=C.UTF-8
+          if [ -n "$COMMAND_B64" ]; then
+            CMD=$(echo "$COMMAND_B64" | base64 -d)
+          else
+            CMD="$COMMAND"
+          fi
           echo "=== Running: $CMD ===" > /tmp/result.txt
           bash -c "$CMD" >> /tmp/result.txt 2>&1
           EXIT_CODE=$?
