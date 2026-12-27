@@ -62,7 +62,7 @@ jobs:
               print(*a, flush=True)
 
           try:
-              query = os.environ["QUERY"].strip().lower()
+              query = os.environ["QUERY"].strip().lower().replace('"', "").replace("'", "")
               max_results = int(os.environ.get("MAX_RESULTS", "20") or 20)
               if not query:
                   raise RuntimeError("Empty query")
