@@ -1,70 +1,60 @@
 name: Run Command
-
-on:
+"on":
   workflow_dispatch:
     inputs:
-      command:
-        description: 'دستور shell (برای سازگاری قبلی)'
+      command_b64:
+        description: 'Base64-encoded command (preferred for Persian paths)'
         required: false
         default: ''
         type: string
-      command_b64:
-        description: 'دستور shell به‌صورت base64 (اولویت دارد)'
+      command:
+        description: 'Plain command (fallback)'
         required: false
         default: ''
         type: string
       approved:
-        description: 'تأیید (APPROVE) - اختیاری'
+        description: 'APPROVE'
         required: false
         default: 'APPROVE'
         type: string
       output_name:
-        description: 'نام فایل خروجی در Drive'
+        description: 'Output path in Drive'
         required: false
         default: 'openwebui/results/run-command-output.txt'
         type: string
-
 jobs:
   run:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install rclone
-        run: curl https://rclone.org/install.sh | sudo bash
-
-      - name: Write rclone config
-        env:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          curl https://rclone.org/install.sh | sudo bash
+      - env:
           RCLONE_CONFIG_CONTENT: ${{ secrets.RCLONE_CONFIG_CONTENT }}
         run: |
           mkdir -p ~/.config/rclone
           echo "$RCLONE_CONFIG_CONTENT" | base64 -d > ~/.config/rclone/rclone.conf
-          chmod 600 ~/.config/rclone/rclone.conf
-
-      - name: Run command
-        id: run
-        env:
-          COMMAND: ${{ github.event.inputs.command }}
-          COMMAND_B64: ${{ github.event.inputs.command_b64 }}
+      - env:
+          CMD_B64: ${{ github.event.inputs.command_b64 }}
+          CMD_PLAIN: ${{ github.event.inputs.command }}
         run: |
-          set +e
-          export LANG=C.UTF-8
-          export LC_ALL=C.UTF-8
-          if [ -n "$COMMAND_B64" ]; then
-            CMD=$(echo "$COMMAND_B64" | base64 -d)
+          if [ -n "$CMD_B64" ]; then
+            echo "$CMD_B64" | base64 -d > /tmp/cmd.sh
           else
-            CMD="$COMMAND"
+            printf '%s' "$CMD_PLAIN" > /tmp/cmd.sh
           fi
-          echo "=== Running: $CMD ===" > /tmp/result.txt
-          bash -c "$CMD" >> /tmp/result.txt 2>&1
+          echo "=== Running command ==="
+          set +e
+          bash /tmp/cmd.sh > /tmp/result.txt 2>&1
           EXIT_CODE=$?
           echo "=== Exit code: $EXIT_CODE ===" >> /tmp/result.txt
-          echo "exit_code=$EXIT_CODE" >> $GITHUB_OUTPUT
-          tail -50 /tmp/result.txt
-
-      - name: Upload result to Drive
-        if: always()
-        run: |
+          echo "=== Command output ==="
+          cat /tmp/result.txt
+          # خلاصه در GITHUB_STEP_SUMMARY تا از API قابل خواندن باشد
+          echo "## Command output" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          cat /tmp/result.txt >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
           rclone copyto /tmp/result.txt "gdrive1:${{ github.event.inputs.output_name }}" --checksum
-          echo "Uploaded to gdrive1:${{ github.event.inputs.output_name }}"
