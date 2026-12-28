@@ -52,7 +52,9 @@ jobs:
           print("UXD files:", uxd)
           PY
           while IFS= read -r f; do
+            f=$(echo "$f" | tr -d '\r')
             [ -z "$f" ] && continue
+            echo "Downloading: [$f]"
             rclone copyto "gdrive1:${BASE_DIR}/${f}" "work/xrd/${f}" --progress
           done < work/uxd_files.txt
           ls -la work/xrd/
