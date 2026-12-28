@@ -70,16 +70,16 @@ jobs:
                   if not text: continue
                   token_score = sum(1 for t in q_tokens if t in text)
                   if token_score == 0: continue
-                  # proximity phrase boost
                   phrase_count = text.count(phrase)
-                  # term frequency boost (cap)
                   tf = sum(min(text.count(t), 5) for t in q_tokens)
-                  # section boost
                   section_boost = 0
                   for sec in ["required characteristics", "definition", "morphological evidence", "illuvial"]:
                       if sec in text and any(t in text for t in q_tokens):
                           section_boost += 3
-                  score = token_score * 10 + phrase_count * 10 + tf + section_boost
+                  # v4: boost Chapter 3 (Diagnostic Horizons) pages 19-47
+                  page_num = p.get("page") or 0
+                  chapter3_boost = 100 if (19 <= page_num <= 47) else 0
+                  score = token_score * 10 + phrase_count * 10 + tf + section_boost + chapter3_boost
                   results.append({
                       "page": p.get("page"),
                       "file": p.get("file"),
