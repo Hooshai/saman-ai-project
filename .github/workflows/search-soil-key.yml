@@ -9,7 +9,7 @@ name: Search Soil Key
       max_results:
         description: "حداکثر نتایج"
         required: false
-        default: "15"
+        default: "30"
       output_dir:
         description: "پوشه خروجی در Drive"
         required: false
@@ -56,19 +56,32 @@ jobs:
           def log(*a): print(*a, flush=True)
           try:
               query = os.environ["QUERY"].strip().lower().replace('"', "").replace("'", "")
-              max_results = int(os.environ.get("MAX_RESULTS", "15") or 15)
+              max_results = int(os.environ.get("MAX_RESULTS", "30") or 30)
               if not query: raise RuntimeError("Empty query")
               with open("work/search/soil-key-pages.json", "r", encoding="utf-8") as f:
                   data = json.load(f)
               pages = data.get("pages", [])
               log("total pages:", len(pages))
               q_tokens = [t for t in re.split(r"\s+", query) if t]
+              phrase = query
               results = []
               for p in pages:
                   text = (p.get("text") or "").lower()
-                  score = sum(1 for t in q_tokens if t in text)
-                  if score > 0:
-                      results.append({"page": p.get("page"), "file": p.get("file"), "score": score, "text": (p.get("text") or "")[:1200]})
+                  if not text: continue
+                  # token score
+                  token_score = sum(1 for t in q_tokens if t in text)
+                  if token_score == 0: continue
+                  # phrase boost
+                  phrase_count = text.count(phrase)
+                  # term frequency boost (cap)
+                  tf = sum(min(text.count(t), 5) for t in q_tokens)
+                  score = token_score * 10 + phrase_count * 5 + tf
+                  results.append({
+                      "page": p.get("page"),
+                      "file": p.get("file"),
+                      "score": score,
+                      "text": (p.get("text") or "")[:1500]
+                  })
               results.sort(key=lambda x: x["score"], reverse=True)
               results = results[:max_results]
               os.makedirs("work/search_out", exist_ok=True)
@@ -76,8 +89,8 @@ jobs:
                   json.dump({"query": query, "count": len(results), "results": results}, f, ensure_ascii=False, indent=2)
               lines = [f"Search: {query}", f"Results: {len(results)}", "=" * 60]
               for i, r in enumerate(results, 1):
-                  lines.append(f"[{i}] Page {r['page']} | File: {r['file']}")
-                  lines.append(f"    {r['text'][:400]}")
+                  lines.append(f"[{i}] Page {r['page']} | File: {r['file']} | score: {r['score']}")
+                  lines.append(f"    {r['text'][:500]}")
                   lines.append("")
               with open("work/search_out/search-results.txt", "w", encoding="utf-8") as f:
                   f.write("\n".join(lines))
