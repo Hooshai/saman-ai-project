@@ -68,19 +68,23 @@ jobs:
               for p in pages:
                   text = (p.get("text") or "").lower()
                   if not text: continue
-                  # token score
                   token_score = sum(1 for t in q_tokens if t in text)
                   if token_score == 0: continue
-                  # phrase boost
+                  # proximity phrase boost
                   phrase_count = text.count(phrase)
                   # term frequency boost (cap)
                   tf = sum(min(text.count(t), 5) for t in q_tokens)
-                  score = token_score * 10 + phrase_count * 5 + tf
+                  # section boost
+                  section_boost = 0
+                  for sec in ["required characteristics", "definition", "morphological evidence", "illuvial"]:
+                      if sec in text and any(t in text for t in q_tokens):
+                          section_boost += 3
+                  score = token_score * 10 + phrase_count * 10 + tf + section_boost
                   results.append({
                       "page": p.get("page"),
                       "file": p.get("file"),
                       "score": score,
-                      "text": (p.get("text") or "")[:1500]
+                      "text": (p.get("text") or "")[:2000]
                   })
               results.sort(key=lambda x: x["score"], reverse=True)
               results = results[:max_results]
@@ -90,7 +94,7 @@ jobs:
               lines = [f"Search: {query}", f"Results: {len(results)}", "=" * 60]
               for i, r in enumerate(results, 1):
                   lines.append(f"[{i}] Page {r['page']} | File: {r['file']} | score: {r['score']}")
-                  lines.append(f"    {r['text'][:500]}")
+                  lines.append(f"    {r['text'][:600]}")
                   lines.append("")
               with open("work/search_out/search-results.txt", "w", encoding="utf-8") as f:
                   f.write("\n".join(lines))
