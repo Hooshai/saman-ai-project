@@ -103,7 +103,8 @@ jobs:
                       continue
               return np.array(tt), np.array(ii), header
 
-          files = sorted(glob.glob("work/xrd/*.uxd") + glob.glob("work/xrd/*.UXD"))
+          all_files = os.listdir("work/xrd")
+          files = sorted([os.path.join("work/xrd", f) for f in all_files if f.lower().endswith(".uxd")])
           print("Files to parse:", files)
           patterns = {}
           for f in files:
