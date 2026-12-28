@@ -48,7 +48,7 @@ jobs:
           files = [l.strip() for l in open("work/all_files.txt") if l.strip()]
           uxd = [f for f in files if f.lower().endswith(".uxd")]
           with open("work/uxd_files.txt", "w", encoding="utf-8") as f:
-              f.write("\n".join(uxd))
+              f.write("\n".join(uxd) + "\n")
           print("UXD files:", uxd)
           PY
           while IFS= read -r f; do
