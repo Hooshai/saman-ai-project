@@ -5,7 +5,7 @@ name: XRD Compare Treatments (Clay)
       base_dir:
         description: "پوشه‌ای که فایل‌های UXD در آن هستند"
         required: true
-        default: "openwebui/results/پروفسور خرمالی/xrd-test-ascii"
+        default: "openwebui/results/p2"
       output_dir:
         description: "پوشه خروجی در Drive"
         required: false
@@ -43,28 +43,23 @@ jobs:
           BASE_DIR: ${{ github.event.inputs.base_dir }}
         run: |
           mkdir -p work/xrd work/out
-          echo "BASE_DIR=$BASE_DIR"
           rclone lsf "gdrive1:${BASE_DIR}/" --files-only > work/all_files.txt 2>&1 || true
-          echo "=== all files ==="
-          cat work/all_files.txt
           python3 - << 'PY'
-          import os
           files = [l.strip() for l in open("work/all_files.txt") if l.strip()]
           uxd = [f for f in files if f.lower().endswith(".uxd")]
-          print("UXD files found:", uxd)
           with open("work/uxd_files.txt", "w", encoding="utf-8") as f:
               f.write("\n".join(uxd))
+          print("UXD files:", uxd)
           PY
           while IFS= read -r f; do
             [ -z "$f" ] && continue
-            echo "Downloading: $f"
             rclone copyto "gdrive1:${BASE_DIR}/${f}" "work/xrd/${f}" --progress
           done < work/uxd_files.txt
           ls -la work/xrd/
-      - name: Compare and interpret
+      - name: Compare and plot (professional)
         run: |
           python3 - << 'PY'
-          import os, glob, json, math
+          import os, glob, json, math, re
           import numpy as np
           from scipy.signal import find_peaks
           import matplotlib
@@ -104,15 +99,12 @@ jobs:
                       continue
               return np.array(tt), np.array(ii), header
 
-          # اصلاح: هم .uxd و هم .UXD
           files = sorted(glob.glob("work/xrd/*.uxd") + glob.glob("work/xrd/*.UXD"))
-          print("UXD files:", files)
           patterns = {}
           for f in files:
               name = os.path.basename(f).replace(".UXD", "").replace(".uxd", "")
               tt, ii, hdr = parse_uxd(f)
               if tt is None:
-                  print("Failed to parse:", name)
                   continue
               wl = float(hdr.get("_WL1", "1.5406")) if hdr else 1.5406
               peaks, _ = find_peaks(ii, prominence=max(10, ii.max() * 0.03), distance=5)
@@ -123,75 +115,108 @@ jobs:
                   peak_list.append({"two_theta": round(float(tt[p]), 3), "d": round(d, 3), "intensity": round(float(ii[p]), 1)})
               peak_list.sort(key=lambda x: x["intensity"], reverse=True)
               patterns[name] = {"tt": tt, "ii": ii, "peaks": peak_list, "wl": wl}
-              print(f"Parsed {name}: {len(tt)} pts, {len(peak_list)} peaks")
 
+          # ترتیب دلخواه: K T (بالا)، K، Mg EG، Mg (پایین)
+          def sort_key(name):
+              n = name.upper()
+              if "K T" in n or "KT" in n: return 0
+              if "K" in n and "MG" not in n: return 1
+              if "MG EG" in n or "MG-EG" in n: return 2
+              if "MG" in n: return 3
+              return 4
+
+          ordered = sorted(patterns.items(), key=lambda kv: sort_key(kv[0]))
+          if not ordered:
+              open("work/out/xrd-compare.txt", "w").write("No UXD files found")
+              raise SystemExit(0)
+
+          # Offset عمودی
+          max_i = max(p["ii"].max() for _, p in ordered)
+          offset_step = max_i * 1.15
+
+          colors = ["green", "blue", "red", "black", "purple"]
+          fig, ax = plt.subplots(figsize=(14, 8))
+
+          # خطوط راهنمای d-spacing
+          d_lines = [(17.0, "Smectite 17Å", "purple"), (14.0, "Chl/Verm 14Å", "magenta"),
+                     (10.0, "Ilt 10Å", "orange"), (7.15, "Kao 7.15Å", "cyan")]
+          wl = ordered[0][1]["wl"]
+          for d_val, label, col in d_lines:
+              if d_val >= 7.0:
+                  tth = 2 * math.degrees(math.asin(wl / (2.0 * d_val)))
+                  ax.axvline(tth, color=col, linestyle=":", linewidth=1, alpha=0.7)
+                  ax.text(tth + 0.1, max_i * 3.6, label, color=col, fontsize=8, rotation=90, va="top")
+
+          # رسم منحنی‌ها با offset
+          for i, (name, pat) in enumerate(ordered):
+              y = pat["ii"] + (len(ordered) - 1 - i) * offset_step
+              ax.plot(pat["tt"], y, linewidth=0.9, color=colors[i % len(colors)])
+              # برچسب نام تیمار
+              ax.text(pat["tt"].max() - 1.5, y.max() + offset_step * 0.05, name, fontsize=10, color=colors[i % len(colors)], fontweight="bold")
+
+          # برچسب قله‌های مهم روی منحنی بالا (اولین تیمار)
+          top_name, top_pat = ordered[0]
+          top_y = top_pat["ii"] + (len(ordered) - 1) * offset_step
+          for pk in top_pat["peaks"][:10]:
+              d = pk["d"]
+              label = None
+              if 9.5 <= d <= 10.5: label = "Ilt"
+              elif 13.5 <= d <= 14.5: label = "Chl"
+              elif 7.0 <= d <= 7.5: label = "Kao"
+              elif 3.2 <= d <= 3.6: label = "Kao, Ilt"
+              if label:
+                  idx = np.argmin(np.abs(top_pat["tt"] - pk["two_theta"]))
+                  ax.annotate(label, xy=(pk["two_theta"], top_y[idx]),
+                              xytext=(pk["two_theta"] + 0.3, top_y[idx] + offset_step * 0.15),
+                              fontsize=8, color="darkred",
+                              arrowprops=dict(arrowstyle="->", color="gray", lw=0.5))
+
+          ax.set_xlabel("2θ (degrees) - Cu Kα")
+          ax.set_ylabel("Intensity (counts, offset for clarity)")
+          ax.set_title(f"XRD Patterns - Clay Treatment Comparison\n{os.path.basename(os.getcwd())}", fontsize=12)
+          ax.set_xlim(3, 26)
+          ax.grid(alpha=0.25)
+          plt.tight_layout()
+          plt.savefig("work/out/xrd-compare.png", dpi=200)
+          print("Plot saved.")
+
+          # --- همان تفسیر متنی قبلی ---
           def has_peak(peaks, target_d, tol=0.5):
               for p in peaks:
                   if abs(p["d"] - target_d) <= tol:
                       return p
               return None
-
           def find_pattern(name_part):
               for k in patterns:
                   if name_part.lower() in k.lower():
                       return k
               return None
 
-          k_key = find_pattern("K.") or find_pattern(" K") or find_pattern("K")
-          kt_key = find_pattern("K T") or find_pattern("KT")
-          mg_key = find_pattern("Mg.") or find_pattern("Mg ")
+          k_key = find_pattern("K.") or find_pattern(" K")
           mgeg_key = find_pattern("Mg EG") or find_pattern("MGEg") or find_pattern("Mg-EG")
-
-          interpretation = []
-          interpretation.append("=== Clay Mineral Diagnosis (Cross-Treatment) ===")
-          interpretation.append(f"Treatments found: {list(patterns.keys())}")
-          interpretation.append("")
-
+          interpretation = ["=== Clay Mineral Diagnosis (Cross-Treatment) ===", f"Treatments found: {list(patterns.keys())}", ""]
           if mgeg_key:
               pk = has_peak(patterns[mgeg_key]["peaks"], 17.0, tol=1.0)
-              if pk:
-                  interpretation.append(f"✅ SMECTITE: Peak at d={pk['d']}Å (2θ={pk['two_theta']}°) in Mg-EG — expanded to ~17Å.")
-              else:
-                  interpretation.append("❌ SMECTITE: No 17Å peak in Mg-EG.")
+              if pk: interpretation.append(f"✅ SMECTITE: d={pk['d']}Å at 2θ={pk['two_theta']}° (Mg-EG)")
           if k_key:
               pk = has_peak(patterns[k_key]["peaks"], 10.0, tol=0.4)
-              if pk:
-                  interpretation.append(f"✅ ILLITE: Peak at d={pk['d']}Å (2θ={pk['two_theta']}°) in K — 10Å stable.")
-          if k_key:
+              if pk: interpretation.append(f"✅ ILLITE: d={pk['d']}Å at 2θ={pk['two_theta']}° (K)")
               pk = has_peak(patterns[k_key]["peaks"], 7.15, tol=0.4)
-              if pk:
-                  interpretation.append(f"✅ KAOLINITE: Peak at d={pk['d']}Å (2θ={pk['two_theta']}°) in K.")
+              if pk: interpretation.append(f"✅ KAOLINITE: d={pk['d']}Å at 2θ={pk['two_theta']}° (K)")
           if k_key and mgeg_key:
               pk_k = has_peak(patterns[k_key]["peaks"], 14.0, tol=0.6)
               pk_eg = has_peak(patterns[mgeg_key]["peaks"], 14.0, tol=0.6)
               if pk_k and pk_eg:
-                  interpretation.append(f"✅ CHLORITE (or vermiculite): 14Å in K (d={pk_k['d']}Å) AND Mg-EG (d={pk_eg['d']}Å).")
+                  interpretation.append(f"✅ CHLORITE/VERMICULITE: 14Å in K (d={pk_k['d']}Å) and Mg-EG (d={pk_eg['d']}Å)")
           if k_key:
               pk = has_peak(patterns[k_key]["peaks"], 10.5, tol=0.3)
-              if pk:
-                  interpretation.append(f"⚠️ PALYGORSKITE (possible): d={pk['d']}Å (2θ={pk['two_theta']}°).")
-          if k_key:
-              pk = has_peak(patterns[k_key]["peaks"], 3.34, tol=0.1)
-              if pk:
-                  interpretation.append(f"ℹ️ QUARTZ: d={pk['d']}Å.")
+              if pk: interpretation.append(f"⚠️ PALYGORSKITE (possible): d={pk['d']}Å")
 
           os.makedirs("work/out", exist_ok=True)
           with open("work/out/xrd-compare.txt", "w", encoding="utf-8") as f:
               f.write("\n".join(interpretation))
           with open("work/out/xrd-compare.json", "w", encoding="utf-8") as f:
               json.dump({"treatments": list(patterns.keys()), "peaks": {k: v["peaks"][:20] for k, v in patterns.items()}, "interpretation": interpretation}, f, ensure_ascii=False, indent=2)
-
-          plt.figure(figsize=(13, 6))
-          colors = ["black", "red", "blue", "green", "purple"]
-          for i, (name, pat) in enumerate(patterns.items()):
-              plt.plot(pat["tt"], pat["ii"], label=name, linewidth=0.7, color=colors[i % len(colors)])
-          plt.xlabel("2θ (degrees)")
-          plt.ylabel("Intensity (counts)")
-          plt.title("XRD - Clay Treatment Comparison")
-          plt.legend()
-          plt.grid(alpha=0.3)
-          plt.tight_layout()
-          plt.savefig("work/out/xrd-compare.png", dpi=150)
           print("\n".join(interpretation))
           print("DONE")
           PY
