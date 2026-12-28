@@ -1,0 +1,203 @@
+name: XRD Parse and Identify Clays
+"on":
+  workflow_dispatch:
+    inputs:
+      uxd_path:
+        description: "مسیر فایل UXD در Drive"
+        required: true
+        default: "openwebui/results/پروفسور خرمالی/تست XRD/1 K.UXD"
+      output_dir:
+        description: "پوشه خروجی در Drive"
+        required: false
+        default: "openwebui/results/پروفسور خرمالی/xrd-analysis"
+jobs:
+  parse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: pip install numpy scipy matplotlib
+      - name: Setup rclone
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONFIG_CONTENT }}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          if "[gdrive1]" in decoded or "type = drive" in decoded:
+              open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded)
+          else:
+              open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(raw)
+          DEC
+          rclone listremotes
+      - name: Download UXD
+        env:
+          UXD_PATH: ${{ github.event.inputs.uxd_path }}
+        run: |
+          mkdir -p work/xrd work/out
+          rclone copyto "gdrive1:${UXD_PATH}" work/xrd/source.uxd --progress
+          ls -la work/xrd/
+      - name: Parse and identify
+        run: |
+          python3 - << 'PY'
+          import re, json, math, os
+          import numpy as np
+          from scipy.signal import find_peaks
+          import matplotlib
+          matplotlib.use("Agg")
+          import matplotlib.pyplot as plt
+
+          with open("work/xrd/source.uxd", "r", encoding="utf-8", errors="replace") as f:
+              lines = f.readlines()
+
+          # Parse header
+          header = {}
+          data_start = None
+          for i, line in enumerate(lines):
+              s = line.strip()
+              if s.startswith("_") and "=" in s:
+                  k, v = s.split("=", 1)
+                  header[k.strip()] = v.strip().strip("'")
+              elif s and not s.startswith("_") and not s.startswith(";"):
+                  # likely first data line
+                  parts = s.split()
+                  if len(parts) == 2:
+                      try:
+                          float(parts[0]); float(parts[1])
+                          data_start = i
+                          break
+                      except ValueError:
+                          pass
+
+          if data_start is None:
+              raise RuntimeError("Could not find data start")
+
+          # Parse data
+          two_theta = []
+          intensity = []
+          for line in lines[data_start:]:
+              s = line.strip()
+              if not s: continue
+              parts = s.split()
+              if len(parts) < 2: continue
+              try:
+                  tt = float(parts[0]); ii = float(parts[1])
+                  two_theta.append(tt); intensity.append(ii)
+              except ValueError:
+                  continue
+
+          two_theta = np.array(two_theta)
+          intensity = np.array(intensity)
+          wl = float(header.get("_WL1", "1.5406"))
+          print(f"Points: {len(two_theta)}, WL: {wl}")
+          print(f"2theta range: {two_theta.min():.2f} - {two_theta.max():.2f}")
+
+          # Find peaks
+          peaks, props = find_peaks(intensity, prominence=max(10, intensity.max() * 0.03), distance=5)
+          print(f"Peaks found: {len(peaks)}")
+
+          # Compute d-spacing
+          peak_list = []
+          for p in peaks:
+              tt = two_theta[p]
+              theta_rad = math.radians(tt / 2.0)
+              d = wl / (2.0 * math.sin(theta_rad))
+              peak_list.append({
+                  "two_theta": round(float(tt), 3),
+                  "intensity": round(float(intensity[p]), 1),
+                  "d_spacing_A": round(d, 3)
+              })
+
+          # Clay reference (d-spacing in Å, 2theta for Cu Kα)
+          clay_ref = [
+              {"name": "Smectite (EG)", "d": 17.0, "note": "expanded with ethylene glycol"},
+              {"name": "Smectite (air-dry)", "d": 14.0, "note": "air-dry, expands to 17 with EG"},
+              {"name": "Vermiculite", "d": 14.0, "note": "14 Å, collapses with K"},
+              {"name": "Chlorite", "d": 14.0, "note": "14 Å, remains with 550°C"},
+              {"name": "Illite", "d": 10.0, "note": "10 Å, stable"},
+              {"name": "Paligorskite", "d": 10.5, "note": "10.5 Å"},
+              {"name": "Kaolinite", "d": 7.15, "note": "7.15 Å, destroyed at 550°C"},
+              {"name": "Chlorite (002)", "d": 7.0, "note": "second order of 14 Å"},
+              {"name": "Quartz", "d": 3.34, "note": "3.34 Å (non-clay, common impurity)"},
+              {"name": "Calcite", "d": 3.03, "note": "3.03 Å (non-clay)"}
+          ]
+
+          # Match peaks to references (within 0.3 Å tolerance)
+          matches = []
+          for ref in clay_ref:
+              for pk in peak_list:
+                  if abs(pk["d_spacing_A"] - ref["d"]) <= 0.3:
+                      matches.append({
+                          "clay": ref["name"],
+                          "ref_d": ref["d"],
+                          "observed_d": pk["d_spacing_A"],
+                          "two_theta": pk["two_theta"],
+                          "intensity": pk["intensity"],
+                          "note": ref["note"]
+                      })
+                      break
+
+          # Output
+          os.makedirs("work/out", exist_ok=True)
+          result = {
+              "source": os.path.basename(header.get("_SAMPLE", "unknown")),
+              "wavelength": wl,
+              "range_2theta": [float(two_theta.min()), float(two_theta.max())],
+              "n_points": len(two_theta),
+              "n_peaks": len(peak_list),
+              "peaks": peak_list,
+              "clay_matches": matches
+          }
+          with open("work/out/xrd-result.json", "w", encoding="utf-8") as f:
+              json.dump(result, f, ensure_ascii=False, indent=2)
+
+          # Text summary
+          lines_out = []
+          lines_out.append(f"=== XRD Analysis ===")
+          lines_out.append(f"Source: {result['source']}")
+          lines_out.append(f"Wavelength: {wl} Å (Cu Kα)")
+          lines_out.append(f"2theta range: {result['range_2theta'][0]:.2f} - {result['range_2theta'][1]:.2f}")
+          lines_out.append(f"Total points: {result['n_points']}")
+          lines_out.append(f"Peaks found: {result['n_peaks']}")
+          lines_out.append("")
+          lines_out.append("=== Top 15 Peaks (by intensity) ===")
+          top_peaks = sorted(peak_list, key=lambda x: x["intensity"], reverse=True)[:15]
+          for pk in top_peaks:
+              lines_out.append(f"  2θ={pk['two_theta']:.2f}° | d={pk['d_spacing_A']:.2f}Å | I={pk['intensity']}")
+          lines_out.append("")
+          lines_out.append("=== Clay Mineral Matches ===")
+          if matches:
+              for m in matches:
+                  lines_out.append(f"  {m['clay']} (ref d={m['ref_d']}Å) -> observed d={m['observed_d']}Å at 2θ={m['two_theta']}° | I={m['intensity']} | {m['note']}")
+          else:
+              lines_out.append("  No matches found within ±0.3 Å tolerance.")
+          with open("work/out/xrd-result.txt", "w", encoding="utf-8") as f:
+              f.write("\n".join(lines_out))
+
+          # Plot
+          plt.figure(figsize=(12, 5))
+          plt.plot(two_theta, intensity, "b-", linewidth=0.6)
+          plt.xlabel("2θ (degrees)")
+          plt.ylabel("Intensity (counts)")
+          plt.title(f"XRD Pattern - {os.path.basename(header.get('_SAMPLE', 'unknown'))}")
+          plt.grid(alpha=0.3)
+          plt.tight_layout()
+          plt.savefig("work/out/xrd-pattern.png", dpi=150)
+          print("Plot saved.")
+          print("DONE")
+          PY
+      - name: Upload results
+        env:
+          OUT_FOLDER: ${{ github.event.inputs.output_dir }}
+        run: |
+          rclone copy work/out "gdrive1:${OUT_FOLDER}/" --progress || true
+          echo "=== Uploaded ==="
+          rclone ls "gdrive1:${OUT_FOLDER}/" | tail -10 || true
