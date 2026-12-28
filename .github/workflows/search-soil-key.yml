@@ -1,0 +1,95 @@
+name: Search Soil Key
+"on":
+  workflow_dispatch:
+    inputs:
+      query:
+        description: "عبارت جستجو"
+        required: true
+        default: "argillic horizon"
+      max_results:
+        description: "حداکثر نتایج"
+        required: false
+        default: "15"
+      output_dir:
+        description: "پوشه خروجی در Drive"
+        required: false
+        default: "openwebui/results/پروفسور خرمالی/soil-taxonomy-key/search"
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Setup rclone
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONFIG_CONTENT }}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          if "[gdrive1]" in decoded or "type = drive" in decoded:
+              open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded)
+              print("DECODED_BASE64: yes")
+          else:
+              open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(raw)
+              print("RAW_PLAIN: yes")
+          DEC
+          rclone listremotes
+      - name: Download Soil Key pages JSON
+        run: |
+          mkdir -p work/search
+          rclone copyto "gdrive1:openwebui/results/پروفسور خرمالی/soil-taxonomy-key/Keys-to-Soil-Taxonomy-pages.json" work/search/soil-key-pages.json --progress
+      - name: Search
+        env:
+          QUERY: ${{ github.event.inputs.query }}
+          MAX_RESULTS: ${{ github.event.inputs.max_results }}
+        run: |
+          python3 - << 'PY'
+          import os, json, re, sys, traceback
+          def log(*a): print(*a, flush=True)
+          try:
+              query = os.environ["QUERY"].strip().lower().replace('"', "").replace("'", "")
+              max_results = int(os.environ.get("MAX_RESULTS", "15") or 15)
+              if not query: raise RuntimeError("Empty query")
+              with open("work/search/soil-key-pages.json", "r", encoding="utf-8") as f:
+                  data = json.load(f)
+              pages = data.get("pages", [])
+              log("total pages:", len(pages))
+              q_tokens = [t for t in re.split(r"\s+", query) if t]
+              results = []
+              for p in pages:
+                  text = (p.get("text") or "").lower()
+                  score = sum(1 for t in q_tokens if t in text)
+                  if score > 0:
+                      results.append({"page": p.get("page"), "file": p.get("file"), "score": score, "text": (p.get("text") or "")[:1200]})
+              results.sort(key=lambda x: x["score"], reverse=True)
+              results = results[:max_results]
+              os.makedirs("work/search_out", exist_ok=True)
+              with open("work/search_out/search-results.json", "w", encoding="utf-8") as f:
+                  json.dump({"query": query, "count": len(results), "results": results}, f, ensure_ascii=False, indent=2)
+              lines = [f"Search: {query}", f"Results: {len(results)}", "=" * 60]
+              for i, r in enumerate(results, 1):
+                  lines.append(f"[{i}] Page {r['page']} | File: {r['file']}")
+                  lines.append(f"    {r['text'][:400]}")
+                  lines.append("")
+              with open("work/search_out/search-results.txt", "w", encoding="utf-8") as f:
+                  f.write("\n".join(lines))
+              log("DONE_SEARCH total:", len(results))
+          except Exception as e:
+              log("FATAL:", repr(e)); traceback.print_exc(); sys.exit(1)
+          PY
+      - name: Upload results
+        if: always()
+        env:
+          OUT_FOLDER: ${{ github.event.inputs.output_dir }}
+        run: |
+          rclone copy work/search_out "gdrive1:${OUT_FOLDER}/" --progress || true
+          echo "=== Uploaded ==="
+          rclone ls "gdrive1:${OUT_FOLDER}/" | tail -10 || true
