@@ -56,10 +56,10 @@ jobs:
             rclone copyto "gdrive1:${BASE_DIR}/${f}" "work/xrd/${f}" --progress
           done < work/uxd_files.txt
           ls -la work/xrd/
-      - name: Compare and plot (professional)
+      - name: Compare and plot (v3)
         run: |
           python3 - << 'PY'
-          import os, glob, json, math, re
+          import os, glob, json, math
           import numpy as np
           from scipy.signal import find_peaks
           import matplotlib
@@ -73,12 +73,14 @@ jobs:
               data_start = None
               for i, line in enumerate(lines):
                   s = line.strip()
-                  if s.startswith("_") and "=" in s:
-                      k, v = s.split("=", 1)
-                      header[k.strip()] = v.strip().strip("'")
-                  elif s and not s.startswith("_") and not s.startswith(";"):
+                  if s.startswith("_"):
+                      if "=" in s:
+                          k, v = s.split("=", 1)
+                          header[k.strip()] = v.strip().strip("'")
+                      # خطوطی مثل _2THETACOUNTS بدون = → نادیده
+                  elif s and not s.startswith(";"):
                       parts = s.split()
-                      if len(parts) == 2:
+                      if len(parts) >= 2:
                           try:
                               float(parts[0]); float(parts[1])
                               data_start = i
@@ -100,11 +102,13 @@ jobs:
               return np.array(tt), np.array(ii), header
 
           files = sorted(glob.glob("work/xrd/*.uxd") + glob.glob("work/xrd/*.UXD"))
+          print("Files to parse:", files)
           patterns = {}
           for f in files:
               name = os.path.basename(f).replace(".UXD", "").replace(".uxd", "")
               tt, ii, hdr = parse_uxd(f)
               if tt is None:
+                  print("FAILED to parse:", name)
                   continue
               wl = float(hdr.get("_WL1", "1.5406")) if hdr else 1.5406
               peaks, _ = find_peaks(ii, prominence=max(10, ii.max() * 0.03), distance=5)
@@ -115,29 +119,26 @@ jobs:
                   peak_list.append({"two_theta": round(float(tt[p]), 3), "d": round(d, 3), "intensity": round(float(ii[p]), 1)})
               peak_list.sort(key=lambda x: x["intensity"], reverse=True)
               patterns[name] = {"tt": tt, "ii": ii, "peaks": peak_list, "wl": wl}
+              print(f"Parsed {name}: {len(tt)} pts")
 
-          # ترتیب دلخواه: K T (بالا)، K، Mg EG، Mg (پایین)
           def sort_key(name):
               n = name.upper()
               if "K T" in n or "KT" in n: return 0
-              if "K" in n and "MG" not in n: return 1
               if "MG EG" in n or "MG-EG" in n: return 2
               if "MG" in n: return 3
+              if "K" in n: return 1
               return 4
 
           ordered = sorted(patterns.items(), key=lambda kv: sort_key(kv[0]))
           if not ordered:
-              open("work/out/xrd-compare.txt", "w").write("No UXD files found")
+              open("work/out/xrd-compare.txt", "w").write("No UXD files parsed")
               raise SystemExit(0)
 
-          # Offset عمودی
           max_i = max(p["ii"].max() for _, p in ordered)
           offset_step = max_i * 1.15
-
           colors = ["green", "blue", "red", "black", "purple"]
           fig, ax = plt.subplots(figsize=(14, 8))
 
-          # خطوط راهنمای d-spacing
           d_lines = [(17.0, "Smectite 17Å", "purple"), (14.0, "Chl/Verm 14Å", "magenta"),
                      (10.0, "Ilt 10Å", "orange"), (7.15, "Kao 7.15Å", "cyan")]
           wl = ordered[0][1]["wl"]
@@ -147,40 +148,20 @@ jobs:
                   ax.axvline(tth, color=col, linestyle=":", linewidth=1, alpha=0.7)
                   ax.text(tth + 0.1, max_i * 3.6, label, color=col, fontsize=8, rotation=90, va="top")
 
-          # رسم منحنی‌ها با offset
           for i, (name, pat) in enumerate(ordered):
               y = pat["ii"] + (len(ordered) - 1 - i) * offset_step
               ax.plot(pat["tt"], y, linewidth=0.9, color=colors[i % len(colors)])
-              # برچسب نام تیمار
               ax.text(pat["tt"].max() - 1.5, y.max() + offset_step * 0.05, name, fontsize=10, color=colors[i % len(colors)], fontweight="bold")
-
-          # برچسب قله‌های مهم روی منحنی بالا (اولین تیمار)
-          top_name, top_pat = ordered[0]
-          top_y = top_pat["ii"] + (len(ordered) - 1) * offset_step
-          for pk in top_pat["peaks"][:10]:
-              d = pk["d"]
-              label = None
-              if 9.5 <= d <= 10.5: label = "Ilt"
-              elif 13.5 <= d <= 14.5: label = "Chl"
-              elif 7.0 <= d <= 7.5: label = "Kao"
-              elif 3.2 <= d <= 3.6: label = "Kao, Ilt"
-              if label:
-                  idx = np.argmin(np.abs(top_pat["tt"] - pk["two_theta"]))
-                  ax.annotate(label, xy=(pk["two_theta"], top_y[idx]),
-                              xytext=(pk["two_theta"] + 0.3, top_y[idx] + offset_step * 0.15),
-                              fontsize=8, color="darkred",
-                              arrowprops=dict(arrowstyle="->", color="gray", lw=0.5))
 
           ax.set_xlabel("2θ (degrees) - Cu Kα")
           ax.set_ylabel("Intensity (counts, offset for clarity)")
-          ax.set_title(f"XRD Patterns - Clay Treatment Comparison\n{os.path.basename(os.getcwd())}", fontsize=12)
+          ax.set_title("XRD Patterns - Clay Treatment Comparison", fontsize=12)
           ax.set_xlim(3, 26)
           ax.grid(alpha=0.25)
           plt.tight_layout()
           plt.savefig("work/out/xrd-compare.png", dpi=200)
-          print("Plot saved.")
+          print("Plot saved with", len(ordered), "treatments")
 
-          # --- همان تفسیر متنی قبلی ---
           def has_peak(peaks, target_d, tol=0.5):
               for p in peaks:
                   if abs(p["d"] - target_d) <= tol:
