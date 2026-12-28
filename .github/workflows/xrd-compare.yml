@@ -1,0 +1,239 @@
+name: XRD Compare Treatments (Clay)
+"on":
+  workflow_dispatch:
+    inputs:
+      base_dir:
+        description: "پوشه‌ای که فایل‌های UXD در آن هستند"
+        required: true
+        default: "openwebui/results/پروفسور خرمالی/تست XRD"
+      file_prefix:
+        description: "پیشوند نام فایل‌ها (مثلاً 1)"
+        required: false
+        default: "1"
+      output_dir:
+        description: "پوشه خروجی در Drive"
+        required: false
+        default: "openwebui/results/پروفسور خرمالی/xrd-analysis"
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: pip install numpy scipy matplotlib
+      - name: Setup rclone
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONFIG_CONTENT }}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          if "[gdrive1]" in decoded or "type = drive" in decoded:
+              open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded)
+          else:
+              open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(raw)
+          DEC
+          rclone listremotes
+      - name: Download all UXD files
+        env:
+          BASE_DIR: ${{ github.event.inputs.base_dir }}
+          PREFIX: ${{ github.event.inputs.file_prefix }}
+        run: |
+          mkdir -p work/xrd work/out
+          rclone lsf "gdrive1:${BASE_DIR}/" --files-only | grep -iE '\.uxd$' | sort > work/all_files.txt
+          cat work/all_files.txt
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            rclone copyto "gdrive1:${BASE_DIR}/${f}" "work/xrd/${f}" --progress
+          done < work/all_files.txt
+          ls -la work/xrd/
+      - name: Compare and interpret
+        run: |
+          python3 - << 'PY'
+          import os, glob, json, math, re
+          import numpy as np
+          from scipy.signal import find_peaks
+          import matplotlib
+          matplotlib.use("Agg")
+          import matplotlib.pyplot as plt
+
+          def parse_uxd(path):
+              with open(path, "r", encoding="utf-8", errors="replace") as f:
+                  lines = f.readlines()
+              header = {}
+              data_start = None
+              for i, line in enumerate(lines):
+                  s = line.strip()
+                  if s.startswith("_") and "=" in s:
+                      k, v = s.split("=", 1)
+                      header[k.strip()] = v.strip().strip("'")
+                  elif s and not s.startswith("_") and not s.startswith(";"):
+                      parts = s.split()
+                      if len(parts) == 2:
+                          try:
+                              float(parts[0]); float(parts[1])
+                              data_start = i
+                              break
+                          except ValueError:
+                              pass
+              if data_start is None:
+                  return None, None, None
+              tt, ii = [], []
+              for line in lines[data_start:]:
+                  s = line.strip()
+                  if not s: continue
+                  parts = s.split()
+                  if len(parts) < 2: continue
+                  try:
+                      tt.append(float(parts[0])); ii.append(float(parts[1]))
+                  except ValueError:
+                      continue
+              return np.array(tt), np.array(ii), header
+
+          files = sorted(glob.glob("work/xrd/*.uxd"))
+          patterns = {}
+          all_peaks = {}
+          for f in files:
+              name = os.path.basename(f).replace(".uxd", "").replace(".UXD", "")
+              tt, ii, hdr = parse_uxd(f)
+              if tt is None:
+                  print("Failed to parse:", name)
+                  continue
+              wl = float(hdr.get("_WL1", "1.5406")) if hdr else 1.5406
+              peaks, _ = find_peaks(ii, prominence=max(10, ii.max() * 0.03), distance=5)
+              peak_list = []
+              for p in peaks:
+                  th = math.radians(tt[p] / 2.0)
+                  d = wl / (2.0 * math.sin(th))
+                  peak_list.append({"two_theta": round(float(tt[p]), 3), "d": round(d, 3), "intensity": round(float(ii[p]), 1)})
+              peak_list.sort(key=lambda x: x["intensity"], reverse=True)
+              patterns[name] = {"tt": tt, "ii": ii, "peaks": peak_list, "wl": wl}
+              all_peaks[name] = peak_list
+              print(f"Parsed {name}: {len(tt)} pts, {len(peak_list)} peaks")
+
+          # --- Diagnostic logic based on treatment comparison ---
+          # Expected clay peaks (Å):
+          # Smectite: 17 (Mg-EG), 14-15 (air dry), collapses to 10 (K)
+          # Vermiculite: 14-15 (Mg-EG), collapses to 10 (K)
+          # Chlorite: 14 (all treatments, remains at 550C)
+          # Illite: 10 (all treatments)
+          # Kaolinite: 7.15 (all, destroyed at 550C)
+          # Palygorskite: 10.5 (all)
+
+          def has_peak(peaks, target_d, tol=0.5):
+              for p in peaks:
+                  if abs(p["d"] - target_d) <= tol:
+                      return p
+              return None
+
+          # get patterns by treatment (fuzzy match)
+          def find_pattern(name_part):
+              for k in patterns:
+                  if name_part.lower() in k.lower():
+                      return k
+              return None
+
+          k_key = find_pattern("K ") or find_pattern(" K") or find_pattern("K.")
+          kt_key = find_pattern("K T") or find_pattern("KT")
+          mg_key = find_pattern("Mg.") or find_pattern("Mg ")
+          mgeg_key = find_pattern("Mg EG") or find_pattern("MGEg") or find_pattern("Mg-EG")
+
+          interpretation = []
+          interpretation.append("=== Clay Mineral Diagnosis (Cross-Treatment) ===")
+          interpretation.append(f"Treatments found: {list(patterns.keys())}")
+          interpretation.append("")
+
+          # Smectite: 17Å in Mg-EG
+          if mgeg_key:
+              pk = has_peak(patterns[mgeg_key]["peaks"], 17.0, tol=1.0)
+              if pk:
+                  interpretation.append(f"✅ SMECTITE: Peak at d={pk['d']}Å (2θ={pk['two_theta']}°) in Mg-EG — expanded to ~17Å. Confirms smectite.")
+              else:
+                  interpretation.append("❌ SMECTITE: No 17Å peak in Mg-EG — smectite not detected (or < detection limit).")
+          else:
+              interpretation.append("⚠️ Mg-EG file not found — cannot confirm smectite expansion.")
+
+          # Illite: 10Å in all
+          if k_key:
+              pk = has_peak(patterns[k_key]["peaks"], 10.0, tol=0.4)
+              if pk:
+                  interpretation.append(f"✅ ILLITE: Peak at d={pk['d']}Å (2θ={pk['two_theta']}°) — present in K treatment. 10Å is stable.")
+          if mgeg_key:
+              pk2 = has_peak(patterns[mgeg_key]["peaks"], 10.0, tol=0.4)
+              if pk2 and k_key:
+                  pk1 = has_peak(patterns[k_key]["peaks"], 10.0, tol=0.4)
+                  if pk1 and abs(pk1["d"] - pk2["d"]) < 0.3:
+                      interpretation.append(f"   Confirmed: 10Å peak unchanged K={pk1['d']}Å vs Mg-EG={pk2['d']}Å → illite (not smectite).")
+
+          # Kaolinite: 7.15Å
+          if k_key:
+              pk = has_peak(patterns[k_key]["peaks"], 7.15, tol=0.4)
+              if pk:
+                  interpretation.append(f"✅ KAOLINITE: Peak at d={pk['d']}Å (2θ={pk['two_theta']}°) — present in K. Should disappear at 550°C (if tested).")
+          if kt_key:
+              pk = has_peak(patterns[kt_key]["peaks"], 7.15, tol=0.4)
+              if pk:
+                  interpretation.append(f"   Kaolinite also present in K-T treatment (d={pk['d']}Å).")
+
+          # Chlorite: 14Å in K and Mg-EG (remains)
+          if k_key and mgeg_key:
+              pk_k = has_peak(patterns[k_key]["peaks"], 14.0, tol=0.6)
+              pk_eg = has_peak(patterns[mgeg_key]["peaks"], 14.0, tol=0.6)
+              if pk_k and pk_eg:
+                  interpretation.append(f"✅ CHLORITE (or vermiculite): 14Å peak in K (d={pk_k['d']}Å) AND in Mg-EG (d={pk_eg['d']}Å) — remains after EG → chlorite. (Vermiculite would collapse to 10Å with K.)")
+              elif pk_k:
+                  interpretation.append(f"⚠️ 14Å in K (d={pk_k['d']}Å) but not in Mg-EG — check vermiculite vs chlorite with 550°C.")
+
+          # Palygorskite: 10.5Å
+          if k_key:
+              pk = has_peak(patterns[k_key]["peaks"], 10.5, tol=0.3)
+              if pk:
+                  interpretation.append(f"⚠️ PALYGORSKITE (possible): Peak at d={pk['d']}Å (2θ={pk['two_theta']}°) — needs confirmation with 400°C or 10.5Å stability.")
+
+          # Quartz: 3.34Å
+          if k_key:
+              pk = has_peak(patterns[k_key]["peaks"], 3.34, tol=0.1)
+              if pk:
+                  interpretation.append(f"ℹ️ QUARTZ (non-clay impurity): Peak at d={pk['d']}Å.")
+
+          # --- Save outputs ---
+          os.makedirs("work/out", exist_ok=True)
+          with open("work/out/xrd-compare.txt", "w", encoding="utf-8") as f:
+              f.write("\n".join(interpretation))
+          with open("work/out/xrd-compare.json", "w", encoding="utf-8") as f:
+              json.dump({
+                  "treatments": list(patterns.keys()),
+                  "peaks": {k: v["peaks"][:20] for k, v in patterns.items()},
+                  "interpretation": interpretation
+              }, f, ensure_ascii=False, indent=2)
+
+          # Plot: all treatments overlaid
+          plt.figure(figsize=(13, 6))
+          colors = ["black", "red", "blue", "green", "purple"]
+          for i, (name, pat) in enumerate(patterns.items()):
+              plt.plot(pat["tt"], pat["ii"], label=name, linewidth=0.7, color=colors[i % len(colors)])
+          plt.xlabel("2θ (degrees)")
+          plt.ylabel("Intensity (counts)")
+          plt.title("XRD - Clay Treatment Comparison")
+          plt.legend()
+          plt.grid(alpha=0.3)
+          plt.tight_layout()
+          plt.savefig("work/out/xrd-compare.png", dpi=150)
+          print("\n".join(interpretation))
+          print("DONE")
+          PY
+      - name: Upload results
+        env:
+          OUT_FOLDER: ${{ github.event.inputs.output_dir }}
+        run: |
+          rclone copy work/out "gdrive1:${OUT_FOLDER}/" --progress || true
+          echo "=== Uploaded ==="
+          rclone ls "gdrive1:${OUT_FOLDER}/" | tail -10 || true
