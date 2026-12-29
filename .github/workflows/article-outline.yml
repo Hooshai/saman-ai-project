@@ -1,3 +1,4 @@
+# v2
 name: Article Outline Generator
 "on":
   workflow_dispatch:
