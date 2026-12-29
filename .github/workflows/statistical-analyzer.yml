@@ -62,7 +62,10 @@ jobs:
                   df = pd.read_csv(path)
           except UnicodeDecodeError:
               # فایل xlsx نبود — به‌عنوان CSV/TXT با encoding جایگزین بخوان
-              df = pd.read_csv(path, sep=None, engine="python", encoding="latin-1")
+              try:
+                  df = pd.read_csv(path, sep=None, engine="python", encoding="latin-1")
+              except Exception:
+                  df = pd.read_csv(path, sep=r"\s+", engine="python", encoding="latin-1", header=None)
           except Exception as e:
               print("Load error:", repr(e))
               raise
