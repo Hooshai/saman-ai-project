@@ -1,0 +1,46 @@
+name: Weathering Index
+"on":
+  workflow_dispatch:
+    inputs:
+      geochem_json:
+        description: "داده‌های ژئوشیمی (اکسیدها) به JSON"
+        required: true
+        default: '{"SiO2":65,"Al2O3":15,"CaO":3,"Na2O":2,"K2O":3,"MgO":2,"Fe2O3":6}'
+      output_dir:
+        required: false
+        default: "openwebui/results/weathering-index"
+jobs:
+  calc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup rclone
+        env: {RCLONE_CONF: "${{ secrets.RCLONE_CONFIG_CONTENT }}"}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded if "[gdrive1]" in decoded else raw)
+          DEC
+      - name: Calculate CIA/PIA
+        env: {DATA: "${{ github.event.inputs.geochem_json }}"}
+        run: |
+          mkdir -p work/out
+          python3 - << 'PY'
+          import os, json
+          d = json.loads(os.environ.get("DATA","{}"))
+          si, al, ca, na, k = d.get("SiO2",0), d.get("Al2O3",0), d.get("CaO",0), d.get("Na2O",0), d.get("K2O",0)
+          # CIA = [Al2O3/(Al2O3+CaO*+Na2O+K2O)]*100
+          ca_star = ca  # بدون تصحیح کربنات/آپاتیت (تقریبی)
+          cia = 100 * al / (al + ca_star + na + k) if (al + ca_star + na + k) else 0
+          # PIA = [(Al2O3-K2O)/(Al2O3+CaO*+Na2O+K2O-K2O)]*100 (تقریبی)
+          pia = 100 * (al - k) / (al + ca_star + na + k - k) if (al + ca_star + na + k - k) else 0
+          out = {"CIA": round(cia,1), "PIA": round(pia,1), "inputs": d, "note": "Simple approximation; for accurate CIA/PIA, correct CaO* for carbonates/apatite and use molar proportions."}
+          open("work/out/weathering-index.json","w").write(json.dumps(out, indent=2))
+          open("work/out/weathering-index.txt","w").write(f"CIA = {out['CIA']}\nPIA = {out['PIA']}")
+          print(out)
+          PY
+          rclone copy work/out "gdrive1:${{ github.event.inputs.output_dir }}/" --progress || true
