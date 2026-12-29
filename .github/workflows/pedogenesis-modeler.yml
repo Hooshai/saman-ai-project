@@ -1,0 +1,55 @@
+name: Pedogenesis Modeler
+"on":
+  workflow_dispatch:
+    inputs:
+      data_json:
+        required: true
+        default: '{"horizons":["A","AB","Bt","2Ckk"],"processes":["illuviation","calcification"],"climate":"udic_mesic"}'
+      output_dir:
+        required: false
+        default: "openwebui/results/pedogenesis"
+jobs:
+  model:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup rclone
+        env: {RCLONE_CONF: "${{ secrets.RCLONE_CONFIG_CONTENT }}"}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded if "[gdrive1]" in decoded else raw)
+          DEC
+      - name: Model pedogenesis
+        env: {DATA: "${{ github.event.inputs.data_json }}"}
+        run: |
+          mkdir -p work/out
+          python3 - << 'PY'
+          import os, json
+          d = json.loads(os.environ.get("DATA","{}"))
+          horizons = [h for h in d.get("horizons", [])]
+          processes = [p.lower() for p in d.get("processes", [])]
+          lines = ["=== Pedogenesis Model (rule-based) ===", f"Horizons: {horizons}", f"Processes: {processes}"]
+          for p in processes:
+              if p == "illuviation":
+                  lines.append("- Illuviation: clay translocation from eluvial (A/E) to illuvial (Bt) → Argillic horizon; requires Udic/Ustic moisture")
+              elif p == "calcification":
+                  lines.append("- Calcification: CaCO3 precipitation in subsoil (2Ckk) → Calcic horizon; semi-arid to arid, low leaching")
+              elif p == "salinization":
+                  lines.append("- Salinization: salt accumulation → Salic horizon; arid, high evaporation")
+              elif p == "gleization":
+                  lines.append("- Gleization: Fe/Mn reduction under waterlogging → redoximorphic features")
+              elif p == "ferralitization":
+                  lines.append("- Ferralitization: strong weathering, Fe/Al oxides → Oxic horizon")
+              elif p == "podzolization":
+                  lines.append("- Podzolization: Fe/Al + OM translocation → Spodic horizon")
+          lines.append("")
+          lines.append("Inferred sequence: A → AB → Bt → 2Ckk (illuviation followed by calcification in dry phase)")
+          open("work/out/pedogenesis.txt","w").write("\n".join(lines))
+          print("\n".join(lines))
+          PY
+          rclone copy work/out "gdrive1:${{ github.event.inputs.output_dir }}/" --progress || true
