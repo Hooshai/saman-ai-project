@@ -50,15 +50,22 @@ jobs:
           path = "work/source"
           analysis = os.environ.get("ANALYSIS", "describe").lower()
           cols = [c.strip() for c in os.environ.get("COLUMNS","").split(",") if c.strip()]
-          if path.endswith((".xlsx",".xls")):
-              sheets = pd.read_excel(path, sheet_name=None)
-              df = next(iter(sheets.values()))
-              for sn, sdf in sheets.items():
-                  sdf = sdf.dropna(how="all")
-                  if len(sdf.columns) >= len(df.columns):
-                      df = sdf
-          else:
-              df = pd.read_csv(path)
+          try:
+              if path.endswith((".xlsx",".xls")):
+                  sheets = pd.read_excel(path, sheet_name=None)
+                  df = next(iter(sheets.values()))
+                  for sn, sdf in sheets.items():
+                      sdf = sdf.dropna(how="all")
+                      if len(sdf.columns) >= len(df.columns):
+                          df = sdf
+              else:
+                  df = pd.read_csv(path)
+          except UnicodeDecodeError:
+              # فایل xlsx نبود — به‌عنوان CSV/TXT با encoding جایگزین بخوان
+              df = pd.read_csv(path, sep=None, engine="python", encoding="latin-1")
+          except Exception as e:
+              print("Load error:", repr(e))
+              raise
           if cols: df = df[[c for c in cols if c in df.columns]]
           num = df.select_dtypes(include=[np.number]).dropna()
           out = [f"=== {analysis} ===", f"rows={len(df)}", f"cols={list(df.columns)}"]
