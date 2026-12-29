@@ -1,0 +1,53 @@
+name: SEM/EDX Analyzer
+"on":
+  workflow_dispatch:
+    inputs:
+      image_path:
+        required: true
+        default: "openwebui/results/p2/تصاویر میکرومورفولوژی/P2-Bt.jpg"
+      output_dir:
+        required: false
+        default: "openwebui/results/sem-edx"
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11"}
+      - run: pip install pillow numpy matplotlib
+      - name: Setup rclone
+        env: {RCLONE_CONF: "${{ secrets.RCLONE_CONFIG_CONTENT }}"}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded if "[gdrive1]" in decoded else raw)
+          DEC
+      - name: Basic image analysis
+        env: {IMG_PATH: "${{ github.event.inputs.image_path }}"}
+        run: |
+          mkdir -p work/out
+          rclone copyto "gdrive1:${IMG_PATH}" work/source.jpg --progress
+          python3 - << 'PY'
+          from PIL import Image
+          import numpy as np, json
+          img = Image.open("work/source.jpg").convert("L")
+          arr = np.array(img)
+          stats = {
+              "size": img.size,
+              "mean": float(arr.mean()),
+              "std": float(arr.std()),
+              "min": int(arr.min()),
+              "max": int(arr.max()),
+              "histogram_peaks": int(len(np.unique(arr))),
+              "note": "Basic SEM/EDX image stats. For elemental analysis, upload EDX spectrum (CSV) instead."
+          }
+          open("work/out/sem-edx.json","w").write(json.dumps(stats, indent=2))
+          open("work/out/sem-edx.txt","w").write("\n".join(f"{k}: {v}" for k,v in stats.items()))
+          print(stats)
+          PY
+          rclone copy work/out "gdrive1:${{ github.event.inputs.output_dir }}/" --progress || true
