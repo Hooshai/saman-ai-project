@@ -3,48 +3,26 @@ name: Statistical Analyzer
   workflow_dispatch:
     inputs:
       data_path:
-        description: "مسیر فایل داده (CSV/XLSX) در Drive"
         required: true
-        default: "openwebui/results/p2/کارت تشریح پروفیل/P2-context.txt"
+        default: "openwebui/results/p2/کارت تشریح پروفیل/P2.xlsx"
       analysis_type:
-        description: "نوع تحلیل: describe, corr, anova, regression, pca"
         required: true
         default: "describe"
-      columns:
-        description: "ستون‌ها (اختیاری، با کاما جدا)"
-        required: false
-        default: ""
-      group_col:
-        description: "ستون گروه (برای ANOVA)"
-        required: false
-        default: ""
-      x_col:
-        description: "ستون X (برای regression)"
-        required: false
-        default: ""
-      y_col:
-        description: "ستون Y (برای regression)"
-        required: false
-        default: ""
-      output_dir:
-        description: "پوشه خروجی در Drive"
-        required: false
-        default: "openwebui/results/stat-analysis"
+      columns: {required: false, default: ""}
+      group_col: {required: false, default: ""}
+      x_col: {required: false, default: ""}
+      y_col: {required: false, default: ""}
+      output_dir: {required: false, default: "openwebui/results/stat-analysis"}
 jobs:
   analyze:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Install dependencies
-        run: pip install pandas scipy scikit-learn matplotlib openpyxl
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11"}
+      - run: pip install pandas scipy scikit-learn matplotlib openpyxl
       - name: Setup rclone
-        env:
-          RCLONE_CONF: ${{ secrets.RCLONE_CONFIG_CONTENT }}
+        env: {RCLONE_CONF: "${{ secrets.RCLONE_CONFIG_CONTENT }}"}
         run: |
           curl https://rclone.org/install.sh | sudo bash
           mkdir -p ~/.config/rclone
@@ -52,147 +30,60 @@ jobs:
           import os, base64
           raw = os.environ.get("RCLONE_CONF", "")
           decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
-          if "[gdrive1]" in decoded or "type = drive" in decoded:
-              open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded)
-          else:
-              open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(raw)
+          open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded if "[gdrive1]" in decoded else raw)
           DEC
-          rclone listremotes
-      - name: Download data
+      - name: Download & Analyze
         env:
           DATA_PATH: ${{ github.event.inputs.data_path }}
-        run: |
-          mkdir -p work/data work/out
-          rclone copyto "gdrive1:${DATA_PATH}" "work/data/source" --progress
-          ls -la work/data/
-      - name: Analyze
-        env:
           ANALYSIS: ${{ github.event.inputs.analysis_type }}
           COLUMNS: ${{ github.event.inputs.columns }}
           GROUP_COL: ${{ github.event.inputs.group_col }}
           X_COL: ${{ github.event.inputs.x_col }}
           Y_COL: ${{ github.event.inputs.y_col }}
         run: |
+          mkdir -p work/out
+          rclone copyto "gdrive1:${DATA_PATH}" "work/source" --progress
           python3 - << 'PY'
-          import os, json, sys
-          import pandas as pd
-          import numpy as np
+          import os, json, numpy as np, pandas as pd
           from scipy import stats
-          import matplotlib
-          matplotlib.use("Agg")
-          import matplotlib.pyplot as plt
-
-          data_path = "work/data/source"
+          import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
+          path = "work/source"
           analysis = os.environ.get("ANALYSIS", "describe").lower()
-          columns = [c.strip() for c in os.environ.get("COLUMNS", "").split(",") if c.strip()]
-
-          # بارگذاری داده (CSV/TXT/Excel)
-          try:
-              if data_path.endswith(".xlsx") or data_path.endswith(".xls"):
-                  df = pd.read_excel(data_path)
-              else:
-                  df = pd.read_csv(data_path, sep=None, engine="python")
-          except Exception as e:
-              print("Load error:", e)
-              # fallback: خواندن به عنوان متن ساده
-              with open(data_path, "r", encoding="utf-8", errors="replace") as f:
-                  lines = f.readlines()
-              print("Raw lines:", len(lines))
-              sys.exit(1)
-
-          if columns:
-              df = df[[c for c in columns if c in df.columns]]
-          df = df.dropna(how="all")
-          numeric = df.select_dtypes(include=[np.number])
-          print("Rows:", len(df), "| Numeric cols:", list(numeric.columns))
-
-          os.makedirs("work/out", exist_ok=True)
-          result = {"analysis": analysis, "rows": len(df), "columns": list(df.columns)}
-          out_lines = [f"=== Statistical Analysis: {analysis} ===", f"Rows: {len(df)}", f"Columns: {list(df.columns)}", ""]
-
+          cols = [c.strip() for c in os.environ.get("COLUMNS","").split(",") if c.strip()]
+          df = pd.read_excel(path) if path.endswith((".xlsx",".xls")) else pd.read_csv(path)
+          if cols: df = df[[c for c in cols if c in df.columns]]
+          num = df.select_dtypes(include=[np.number]).dropna()
+          out = [f"=== {analysis} ===", f"rows={len(df)}", f"cols={list(df.columns)}"]
           if analysis == "describe":
-              desc = numeric.describe().T
-              result["describe"] = desc.to_dict()
-              out_lines.append(desc.to_string())
-              desc.to_csv("work/out/describe.csv")
-
+              out.append(num.describe().T.to_string())
+              num.describe().T.to_csv("work/out/describe.csv")
           elif analysis == "corr":
-              corr = numeric.corr()
-              result["correlation"] = corr.to_dict()
-              out_lines.append(corr.round(3).to_string())
-              corr.to_csv("work/out/correlation.csv")
-              # heatmap
-              plt.figure(figsize=(8, 6))
-              plt.imshow(corr, cmap="coolwarm", vmin=-1, vmax=1)
-              plt.colorbar()
-              plt.xticks(range(len(corr.columns)), corr.columns, rotation=45, ha="right")
-              plt.yticks(range(len(corr.columns)), corr.columns)
-              plt.title("Correlation Matrix")
-              plt.tight_layout()
-              plt.savefig("work/out/correlation.png", dpi=150)
-
+              c = num.corr(); out.append(c.round(3).to_string()); c.to_csv("work/out/correlation.csv")
+              plt.figure(figsize=(8,6)); plt.imshow(c, cmap="coolwarm", vmin=-1, vmax=1); plt.colorbar()
+              plt.xticks(range(len(c.columns)), c.columns, rotation=45, ha="right"); plt.yticks(range(len(c.columns)), c.columns)
+              plt.tight_layout(); plt.savefig("work/out/correlation.png", dpi=150)
           elif analysis == "anova":
-              group_col = os.environ.get("GROUP_COL", "")
-              if not group_col or group_col not in df.columns:
-                  out_lines.append("Group column not found or not specified.")
-              else:
-                  groups = [g[df[group_col].astype(str) == g][numeric.columns[0]].dropna().values for g in df[group_col].astype(str).unique()]
+              gcol = os.environ.get("GROUP_COL","")
+              if gcol in df.columns:
+                  groups = [g[num.columns[0]].dropna().values for _, g in df.groupby(gcol)]
                   f, p = stats.f_oneway(*groups)
-                  result["anova"] = {"F": float(f), "p": float(p), "groups": list(df[group_col].astype(str).unique())}
-                  out_lines.append(f"ANOVA F={f:.4f}, p={p:.4g}")
-                  out_lines.append("Significant" if p < 0.05 else "Not significant")
-
+                  out.append(f"F={f:.4f} p={p:.4g} {'sig' if p<0.05 else 'ns'}")
           elif analysis == "regression":
-              x_col = os.environ.get("X_COL", "")
-              y_col = os.environ.get("Y_COL", "")
-              if x_col in numeric.columns and y_col in numeric.columns:
-                  x, y = numeric[x_col].dropna(), numeric[y_col].dropna()
-                  n = min(len(x), len(y))
-                  x, y = x[:n], y[:n]
-                  slope, intercept, r, p, se = stats.linregress(x, y)
-                  result["regression"] = {"slope": float(slope), "intercept": float(intercept), "r": float(r), "p": float(p), "se": float(se)}
-                  out_lines.append(f"Regression: y = {slope:.4f} * x + {intercept:.4f}")
-                  out_lines.append(f"r = {r:.4f}, p = {p:.4g}, SE = {se:.4f}")
-                  plt.figure(figsize=(7, 5))
-                  plt.scatter(x, y, alpha=0.7)
-                  plt.plot(x, slope * x + intercept, "r-", linewidth=1.5)
-                  plt.xlabel(x_col); plt.ylabel(y_col); plt.title(f"Regression: {y_col} vs {x_col}")
-                  plt.grid(alpha=0.3); plt.tight_layout()
+              xcol, ycol = os.environ.get("X_COL",""), os.environ.get("Y_COL","")
+              if xcol in num.columns and ycol in num.columns:
+                  s, b, r, p, se = stats.linregress(num[xcol], num[ycol])
+                  out.append(f"y = {s:.4f}x + {b:.4f} | r={r:.4f} p={p:.4g}")
+                  plt.figure(figsize=(7,5)); plt.scatter(num[xcol], num[ycol]); plt.plot(num[xcol], s*num[xcol]+b, "r-")
+                  plt.xlabel(xcol); plt.ylabel(ycol); plt.grid(alpha=0.3); plt.tight_layout()
                   plt.savefig("work/out/regression.png", dpi=150)
-              else:
-                  out_lines.append("X or Y column not found.")
-
           elif analysis == "pca":
-              from sklearn.decomposition import PCA
-              from sklearn.preprocessing import StandardScaler
-              X = numeric.dropna().values
-              Xs = StandardScaler().fit_transform(X)
-              pca = PCA(n_components=min(3, Xs.shape[1]))
-              Xp = pca.fit_transform(Xs)
-              result["pca"] = {"explained_variance": [float(v) for v in pca.explained_variance_ratio_], "components": pca.components_.tolist()}
-              out_lines.append(f"Explained variance: {pca.explained_variance_ratio_}")
-              plt.figure(figsize=(8, 6))
-              plt.scatter(Xp[:, 0], Xp[:, 1], alpha=0.7)
-              plt.xlabel(f"PC1 ({pca.explained_variance_ratio_[0]*100:.1f}%)")
-              plt.ylabel(f"PC2 ({pca.explained_variance_ratio_[1]*100:.1f}%)")
-              plt.title("PCA Biplot")
-              plt.grid(alpha=0.3); plt.tight_layout()
-              plt.savefig("work/out/pca.png", dpi=150)
-          else:
-              out_lines.append("Unknown analysis type. Use: describe, corr, anova, regression, pca")
-
-          with open("work/out/stat-result.json", "w", encoding="utf-8") as f:
-              json.dump(result, f, ensure_ascii=False, indent=2)
-          with open("work/out/stat-result.txt", "w", encoding="utf-8") as f:
-              f.write("\n".join(out_lines))
-          print("\n".join(out_lines))
-          print("DONE")
+              from sklearn.decomposition import PCA; from sklearn.preprocessing import StandardScaler
+              X = StandardScaler().fit_transform(num.values)
+              pca = PCA(n_components=min(3, X.shape[1])); Xp = pca.fit_transform(X)
+              out.append(f"explained={pca.explained_variance_ratio_}")
+              plt.figure(figsize=(8,6)); plt.scatter(Xp[:,0], Xp[:,1]); plt.xlabel("PC1"); plt.ylabel("PC2"); plt.grid(alpha=0.3)
+              plt.tight_layout(); plt.savefig("work/out/pca.png", dpi=150)
+          with open("work/out/stat-result.txt","w",encoding="utf-8") as f: f.write("\n".join(out))
+          print("\n".join(out))
           PY
-      - name: Upload results
-        if: always()
-        env:
-          OUT_FOLDER: ${{ github.event.inputs.output_dir }}
-        run: |
-          rclone copy work/out "gdrive1:${OUT_FOLDER}/" --progress || true
-          echo "=== Uploaded ==="
-          rclone ls "gdrive1:${OUT_FOLDER}/" | tail -10 || true
+          rclone copy work/out "gdrive1:${{ github.event.inputs.output_dir }}/" --progress || true
