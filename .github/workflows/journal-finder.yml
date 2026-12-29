@@ -1,0 +1,60 @@
+name: Journal Finder
+"on":
+  workflow_dispatch:
+    inputs:
+      topic:
+        required: true
+        default: "Argillic horizon development in calcareous soils of northern Iran"
+      output_dir:
+        required: false
+        default: "openwebui/results/journal-finder"
+jobs:
+  find:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup rclone
+        env: {RCLONE_CONF: "${{ secrets.RCLONE_CONFIG_CONTENT }}"}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded if "[gdrive1]" in decoded else raw)
+          DEC
+      - name: Suggest journals
+        env: {TOPIC: "${{ github.event.inputs.topic }}"}
+        run: |
+          mkdir -p work/out
+          python3 - << 'PY'
+          import os
+          topic = os.environ.get("TOPIC","").lower()
+          journals = [
+              {"name": "Geoderma", "scope": "soil science, pedogenesis, mineralogy", "keywords": ["soil", "argillic", "clay", "pedogenesis", "micromorphology"]},
+              {"name": "Catena", "scope": "soil geomorphology, landscape evolution", "keywords": ["soil", "landscape", "erosion", "weathering"]},
+              {"name": "Quaternary International", "scope": "quaternary, paleosol, loess", "keywords": ["paleosol", "loess", "pleistocene", "holocene", "paleoclimate"]},
+              {"name": "Geoderma Regional", "scope": "regional soil studies", "keywords": ["iran", "soil", "regional"]},
+              {"name": "Soil Science Society of America Journal", "scope": "soil physics, chemistry, mineralogy", "keywords": ["soil", "mineralogy", "chemistry"]},
+              {"name": "European Journal of Soil Science", "scope": "soil science", "keywords": ["soil", "micromorphology", "mineralogy"]},
+              {"name": "Journal of Soil Science and Plant Nutrition", "scope": "soil-plant", "keywords": ["soil", "plant", "nutrient"]},
+              {"name": "Aeolian Research", "scope": "loess, dust, aeolian", "keywords": ["loess", "dust", "aeolian"]},
+              {"name": "Palaeogeography Palaeoclimatology Palaeoecology", "scope": "paleoclimate", "keywords": ["paleoclimate", "palaeosol", "holocene"]},
+              {"name": "Journal of Asian Earth Sciences", "scope": "Asian geology, soils", "keywords": ["iran", "asia", "geology"]},
+              {"name": "Environmental Earth Sciences", "scope": "environmental geology", "keywords": ["environment", "soil", "water"]},
+              {"name": "Land Degradation & Development", "scope": "land degradation", "keywords": ["degradation", "soil", "land"]},
+          ]
+          scored = []
+          for j in journals:
+              sc = sum(1 for kw in j["keywords"] if kw in topic)
+              if sc > 0:
+                  scored.append((sc, j["name"], j["scope"]))
+          scored.sort(reverse=True)
+          lines = ["=== Journal Finder ===", f"Topic: {topic}", ""]
+          for sc, name, scope in scored[:10]:
+              lines.append(f"- {name} (score {sc}): {scope}")
+          open("work/out/journal-finder.txt","w").write("\n".join(lines))
+          print("\n".join(lines))
+          PY
+          rclone copy work/out "gdrive1:${{ github.event.inputs.output_dir }}/" --progress || true
