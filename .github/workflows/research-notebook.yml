@@ -1,0 +1,60 @@
+name: Research Notebook
+"on":
+  workflow_dispatch:
+    inputs:
+      action:
+        required: true
+        default: "add"
+      note:
+        required: false
+        default: ""
+      tag:
+        required: false
+        default: ""
+      notebook_path:
+        required: false
+        default: "openwebui/results/notebook/notebook.md"
+jobs:
+  manage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup rclone
+        env: {RCLONE_CONF: "${{ secrets.RCLONE_CONFIG_CONTENT }}"}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded if "[gdrive1]" in decoded else raw)
+          DEC
+      - name: Manage notebook
+        env:
+          ACTION: ${{ github.event.inputs.action }}
+          NOTE: ${{ github.event.inputs.note }}
+          TAG: ${{ github.event.inputs.tag }}
+          PATH: ${{ github.event.inputs.notebook_path }}
+        run: |
+          mkdir -p work/out
+          rclone copyto "gdrive1:${PATH}" work/notebook.md 2>/dev/null || echo "# Research Notebook" > work/notebook.md
+          python3 - << 'PY'
+          import os, datetime
+          path = "work/notebook.md"
+          content = open(path, encoding="utf-8").read()
+          action = os.environ.get("ACTION", "add")
+          note = os.environ.get("NOTE", "")
+          tag = os.environ.get("TAG", "")
+          if action == "add" and note.strip():
+              ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+              block = f"\n\n## {ts} {('['+tag+']') if tag else ''}\n{note.strip()}\n"
+              content = content.rstrip() + block
+              open(path, "w", encoding="utf-8").write(content)
+              print("Added note.")
+          elif action == "list":
+              print(content[:3000])
+          else:
+              print("Nothing to do.")
+          PY
+          rclone copy work/notebook.md "gdrive1:$(dirname "${PATH}")/" --progress || true
