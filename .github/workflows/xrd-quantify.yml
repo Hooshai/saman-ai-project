@@ -1,0 +1,81 @@
+name: XRD Quantify
+"on":
+  workflow_dispatch:
+    inputs:
+      uxd_path:
+        required: true
+        default: "openwebui/results/p2/کانی شناسی/3 K.UXD"
+      output_dir:
+        required: false
+        default: "openwebui/results/p2/analysis/xrd-quantify"
+jobs:
+  quantify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11"}
+      - run: pip install numpy scipy matplotlib
+      - name: Setup rclone
+        env: {RCLONE_CONF: "${{ secrets.RCLONE_CONFIG_CONTENT }}"}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded if "[gdrive1]" in decoded else raw)
+          DEC
+      - name: Download & Quantify
+        env: {UXD_PATH: "${{ github.event.inputs.uxd_path }}"}
+        run: |
+          mkdir -p work/out
+          rclone copyto "gdrive1:${UXD_PATH}" work/source.uxd --progress
+          python3 - << 'PY'
+          import math, json, numpy as np
+          from scipy.signal import find_peaks
+          # پارس UXD
+          lines = open("work/source.uxd", encoding="utf-8", errors="replace").readlines()
+          hdr, data_start = {}, None
+          for i, l in enumerate(lines):
+              s = l.strip()
+              if s.startswith("_") and "=" in s:
+                  k, v = s.split("=", 1); hdr[k.strip()] = v.strip().strip("'")
+              elif s and not s.startswith("_") and not s.startswith(";"):
+                  p = s.split()
+                  if len(p) >= 2:
+                      try: float(p[0]); float(p[1]); data_start = i; break
+                      except: pass
+          tt, ii = [], []
+          for l in lines[data_start:]:
+              p = l.strip().split()
+              if len(p) >= 2:
+                  try: tt.append(float(p[0])); ii.append(float(p[1]))
+                  except: pass
+          tt, ii = np.array(tt), np.array(ii)
+          wl = float(hdr.get("_WL1", "1.5406"))
+          peaks, _ = find_peaks(ii, prominence=max(10, ii.max()*0.03), distance=5)
+          # RIR تقریبی برای کانی‌های رسی رایج (مرجع: Hubbard & Snyder 1988; درصد تقریبی)
+          RIR = {"Smectite": 0.5, "Illite": 1.0, "Kaolinite": 1.0, "Chlorite": 0.7, "Palygorskite": 0.6, "Quartz": 3.0, "Calcite": 3.2}
+          # peak→mineral mapping (d-spacing)
+          refs = [(17.0, "Smectite"), (14.0, "Chlorite"), (10.0, "Illite"), (10.5, "Palygorskite"), (7.15, "Kaolinite"), (3.34, "Quartz"), (3.03, "Calcite")]
+          found = {}
+          for p in peaks:
+              d = wl / (2 * math.sin(math.radians(tt[p]/2)))
+              for ref_d, name in refs:
+                  if abs(d - ref_d) < 0.5 and name not in found:
+                      found[name] = float(ii[p])
+          # semi-quant: I / RIR
+          weights = {n: found[n]/RIR.get(n, 1.0) for n in found}
+          total = sum(weights.values()) or 1.0
+          pct = {n: round(100*weights[n]/total, 1) for n in weights}
+          out = ["=== XRD Semi-Quantitative ===", f"wavelength={wl}Å", f"peaks={len(peaks)}", "", "Detected (d-spacing match):"]
+          for n, I in found.items(): out.append(f"  {n}: I={I:.1f}, RIR={RIR.get(n,1.0)}, est%={pct[n]}%")
+          out.append("")
+          out.append("NOTE: Semi-quantitative only (RIR method). For quantitative analysis, use full-profile Rietveld refinement with standards.")
+          open("work/out/xrd-quantify.txt","w",encoding="utf-8").write("\n".join(out))
+          json.dump({"found": found, "percent_estimate": pct}, open("work/out/xrd-quantify.json","w"), ensure_ascii=False, indent=2)
+          print("\n".join(out))
+          PY
+          rclone copy work/out "gdrive1:${{ github.event.inputs.output_dir }}/" --progress || true
