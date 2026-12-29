@@ -1,0 +1,49 @@
+name: Extract Tables from PDF
+"on":
+  workflow_dispatch:
+    inputs:
+      pdf_path:
+        required: true
+        default: "openwebui/results/p2/کارت تشریح پروفیل/P2-context.txt"
+      output_dir:
+        required: false
+        default: "openwebui/results/pdf-tables"
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11"}
+      - run: pip install pdfplumber camelot-py openpyxl pandas
+      - name: Setup rclone
+        env: {RCLONE_CONF: "${{ secrets.RCLONE_CONFIG_CONTENT }}"}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded if "[gdrive1]" in decoded else raw)
+          DEC
+      - name: Extract
+        env: {PDF_PATH: "${{ github.event.inputs.pdf_path }}"}
+        run: |
+          mkdir -p work/out
+          rclone copyto "gdrive1:${PDF_PATH}" work/source.pdf --progress
+          python3 - << 'PY'
+          import pdfplumber, pandas as pd, json
+          tables = []
+          with pdfplumber.open("work/source.pdf") as pdf:
+              for i, page in enumerate(pdf.pages, 1):
+                  for j, tbl in enumerate(page.extract_tables() or []):
+                      df = pd.DataFrame(tbl)
+                      fn = f"work/out/table_p{i}_{j}.csv"
+                      df.to_csv(fn, index=False)
+                      tables.append({"page": i, "table": j, "rows": len(df), "cols": len(df.columns), "file": fn})
+          json.dump(tables, open("work/out/tables.json","w"), ensure_ascii=False, indent=2)
+          print(f"Extracted {len(tables)} tables")
+          for t in tables[:10]: print(t)
+          PY
+          rclone copy work/out "gdrive1:${{ github.event.inputs.output_dir }}/" --progress || true
