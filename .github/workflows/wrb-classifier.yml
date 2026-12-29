@@ -1,0 +1,59 @@
+name: WRB Classifier
+"on":
+  workflow_dispatch:
+    inputs:
+      data_json:
+        description: "داده‌های خاک به صورت JSON (خاک/افق/ویژگی‌ها)"
+        required: true
+        default: '{"diagnostic_horizons":["argillic","calcic"],"pH":7.3,"CEC":23.3,"texture":"silty clay","organic_carbon":1.0}'
+      output_dir:
+        required: false
+        default: "openwebui/results/wrb-classification"
+jobs:
+  classify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup rclone
+        env: {RCLONE_CONF: "${{ secrets.RCLONE_CONFIG_CONTENT }}"}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded if "[gdrive1]" in decoded else raw)
+          DEC
+      - name: Classify (rule-based)
+        env:
+          DATA: ${{ github.event.inputs.data_json }}
+        run: |
+          mkdir -p work/out
+          python3 - << 'PY'
+          import os, json
+          data = json.loads(os.environ.get("DATA", "{}"))
+          horizons = set(h.lower() for h in data.get("diagnostic_horizons", []))
+          ph = data.get("pH")
+          cec = data.get("CEC")
+          om = data.get("organic_carbon")
+          ref_soil = "Regosols"
+          if "histosol" in horizons or (om and om > 12): ref_soil = "Histosols"
+          elif "anthrosol" in horizons: ref_soil = "Anthrosols"
+          elif "argillic" in horizons and "calcic" not in horizons: ref_soil = "Luvisols"
+          elif "argillic" in horizons and "calcic" in horizons: ref_soil = "Calcic Luvisols"
+          elif "calcic" in horizons: ref_soil = "Calcisols"
+          elif "gypsic" in horizons: ref_soil = "Gypsisols"
+          elif "salic" in horizons: ref_soil = "Solonchaks"
+          elif "natric" in horizons: ref_soil = "Solonetz"
+          elif "vertic" in horizons or "slickensides" in horizons: ref_soil = "Vertisols"
+          elif "kandic" in horizons: ref_soil = "Acrisols"
+          elif "oxic" in horizons: ref_soil = "Ferralsols"
+          elif "spodic" in horizons: ref_soil = "Podzols"
+          elif "cambic" in horizons: ref_soil = "Cambisols"
+          out = {"WRB_2022_reference_soil": ref_soil, "diagnostic_horizons": list(horizons)}
+          open("work/out/wrb-classification.json","w").write(json.dumps(out, ensure_ascii=False, indent=2))
+          open("work/out/wrb-classification.txt","w").write(f"WRB 2022: {ref_soil}\nDiagnostic: {', '.join(horizons)}")
+          print(out)
+          PY
+          rclone copy work/out "gdrive1:${{ github.event.inputs.output_dir }}/" --progress || true
