@@ -45,7 +45,7 @@ jobs:
           mkdir -p work/search work/out
           rclone copyto "gdrive1:openwebui/results/khormali-openalex/khormali-articles.json" work/search/khormali-articles.json --progress
           ls -la work/search/
-      - name: Search (OR + boost)
+      - name: Search (works structure + OR)
         env:
           QUERY: ${{ github.event.inputs.query }}
           MAX_RESULTS: ${{ github.event.inputs.max_results }}
@@ -59,42 +59,55 @@ jobs:
               if not query: raise RuntimeError("Empty query")
               with open("work/search/khormali-articles.json", "r", encoding="utf-8") as f:
                   data = json.load(f)
+              # ساختار واقعی: {"works": [...]}
               if isinstance(data, dict):
-                  items = data.get("results", data.get("articles", data.get("items", [])))
+                  items = data.get("works", [])
               elif isinstance(data, list):
                   items = data
               else:
                   items = []
-              log("total articles:", len(items))
+              log("total works:", len(items))
               q_tokens = [t for t in re.split(r"\s+", query) if t and len(t) > 2]
               phrase = query
               results = []
               for it in items:
-                  title = str(it.get("title", "") or "").lower()
-                  abstract = str(it.get("abstract", "") or "").lower()
-                  year = str(it.get("publication_year", it.get("year", "")) or "")
+                  # فیلدهای OpenAlex: title (str), abstract (str یا inverted index)
+                  title = it.get("title", "") or ""
+                  if isinstance(title, dict):
+                      title = title.get("display_name", "")
+                  title_l = str(title).lower()
+                  abstract = it.get("abstract", "") or ""
+                  if isinstance(abstract, dict):
+                      # inverted index → reconstruct
+                      inv = abstract
+                      words = {}
+                      for w, pos in inv.items():
+                          if isinstance(pos, list):
+                              for p in pos:
+                                  words[p] = w
+                      abstract = " ".join(words[i] for i in sorted(words))
+                  abstract_l = str(abstract).lower()
+                  year = it.get("publication_year", it.get("year", "")) or ""
                   authors = it.get("authorships", it.get("authors", []))
                   if isinstance(authors, list) and authors and isinstance(authors[0], dict):
                       authors = ", ".join(a.get("author", {}).get("display_name", a.get("display_name", "")) for a in authors[:3])
                   else:
                       authors = str(authors)[:200]
-                  text = title + " " + abstract
-                  # OR scoring: each token gives points independently
+                  text = title_l + " " + abstract_l
                   token_score = sum(1 for t in q_tokens if t in text)
                   if token_score == 0: continue
                   phrase_count = text.count(phrase)
                   tf = sum(min(text.count(t), 5) for t in q_tokens)
-                  title_boost = sum(2 for t in q_tokens if t in title)
-                  # boost if author includes Khormali
+                  title_boost = sum(2 for t in q_tokens if t in title_l)
                   author_boost = 5 if "khormali" in authors.lower() else 0
                   score = token_score * 10 + phrase_count * 15 + tf + title_boost * 5 + author_boost
                   results.append({
-                      "title": it.get("title", ""),
+                      "title": title,
                       "year": year,
                       "authors": authors,
                       "doi": it.get("doi", ""),
                       "score": score,
-                      "abstract": (it.get("abstract", "") or "")[:800]
+                      "abstract": (abstract or "")[:800]
                   })
               results.sort(key=lambda x: x["score"], reverse=True)
               results = results[:max_results]
