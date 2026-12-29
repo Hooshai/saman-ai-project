@@ -38,7 +38,7 @@ jobs:
           TAG: ${{ github.event.inputs.tag }}
           PATH: ${{ github.event.inputs.notebook_path }}
         run: |
-          mkdir -p work/out
+          /bin/mkdir -p work/out
           rclone copyto "gdrive1:${PATH}" work/notebook.md 2>/dev/null || printf "# Research Notebook\n" > work/notebook.md
           python3 - << 'PY'
           import os, datetime
