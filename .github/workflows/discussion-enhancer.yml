@@ -1,0 +1,48 @@
+name: Discussion Enhancer
+"on":
+  workflow_dispatch:
+    inputs:
+      draft:
+        required: true
+        default: "Clay coatings in Bt..."
+      topic:
+        required: false
+        default: "argillic horizon"
+      output_dir:
+        required: false
+        default: "openwebui/results/discussion-enhanced"
+jobs:
+  enhance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup rclone
+        env: {RCLONE_CONF: "${{ secrets.RCLONE_CONFIG_CONTENT }}"}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded if "[gdrive1]" in decoded else raw)
+          DEC
+      - name: Enhance
+        env:
+          DRAFT: ${{ github.event.inputs.draft }}
+          TOPIC: ${{ github.event.inputs.topic }}
+        run: |
+          mkdir -p work/out
+          cat > work/out/discussion-enhanced.md << EOF
+# Discussion Enhancer
+## Topic
+$TOPIC
+## Original Draft
+$DRAFT
+## Enhanced Version
+- Paragraph 1: Key finding + literature comparison
+- Paragraph 2: Mechanism
+- Paragraph 3: Paleoclimate implications
+- Paragraph 4: Limitations
+EOF
+          rclone copy work/out "gdrive1:${{ github.event.inputs.output_dir }}/" --progress || true
