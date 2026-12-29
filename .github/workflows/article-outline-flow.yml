@@ -1,0 +1,36 @@
+name: Article Outline Flow
+"on":
+  workflow_dispatch:
+    inputs:
+      topic:
+        required: true
+        default: "Argillic horizon"
+      study_data:
+        required: false
+        default: "P2 data"
+      output_dir:
+        required: false
+        default: "openwebui/results/article-outline"
+jobs:
+  outline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup rclone
+        env: {RCLONE_CONF: "${{ secrets.RCLONE_CONFIG_CONTENT }}"}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded if "[gdrive1]" in decoded else raw)
+          DEC
+      - name: Generate
+        env:
+          TOPIC: ${{ github.event.inputs.topic }}
+        run: |
+          mkdir -p work/out
+          printf "# Article Outline\n## Title\n%s\n" "$TOPIC" > work/out/outline.md
+          rclone copy work/out "gdrive1:${{ github.event.inputs.output_dir }}/" --progress || true
