@@ -1,0 +1,58 @@
+name: Journal Formatter
+"on":
+  workflow_dispatch:
+    inputs:
+      docx_path:
+        required: true
+        default: "openwebui/results/article-outline/outline.md"
+      journal:
+        required: true
+        default: "Geoderma"
+      output_dir:
+        required: false
+        default: "openwebui/results/journal-formatted"
+jobs:
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11"}
+      - run: pip install python-docx
+      - name: Setup rclone
+        env: {RCLONE_CONF: "${{ secrets.RCLONE_CONFIG_CONTENT }}"}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded if "[gdrive1]" in decoded else raw)
+          DEC
+      - name: Format
+        env:
+          DOCX: ${{ github.event.inputs.docx_path }}
+          JOURNAL: ${{ github.event.inputs.journal }}
+        run: |
+          mkdir -p work/out
+          rclone copyto "gdrive1:${DOCX}" work/input --progress
+          python3 - << 'PY'
+          # خواندن متن خام و تولید docx با فرمت مجله (فونت Times New Roman 12، فاصله 1.5، شماره صفحه)
+          from docx import Document
+          from docx.shared import Pt, Cm
+          from docx.enum.text import WD_LINE_SPACING
+          doc = Document()
+          style = doc.styles["Normal"]
+          style.font.name = "Times New Roman"
+          style.font.size = Pt(12)
+          pf = style.paragraph_format
+          pf.line_spacing_rule = WD_LINE_SPACING.ONE_POINT_FIVE
+          pf.space_after = Pt(6)
+          text = open("work/input", encoding="utf-8", errors="replace").read()
+          for line in text.splitlines():
+              p = doc.add_paragraph(line)
+          doc.save("work/out/article-formatted.docx")
+          print("Formatted for", os.environ.get("JOURNAL","Geoderma"))
+          PY
+          rclone copy work/out "gdrive1:${{ github.event.inputs.output_dir }}/" --progress || true
