@@ -1,0 +1,101 @@
+name: XLSX to Text
+"on":
+  workflow_dispatch:
+    inputs:
+      xlsx_path:
+        description: "مسیر فایل xlsx در Drive"
+        required: true
+        default: "openwebui/results/p2/کارت تشریح پروفیل/P2.xlsx"
+      output_txt:
+        description: "مسیر خروجی txt در Drive (اختیاری)"
+        required: false
+        default: ""
+jobs:
+  xlsx-to-text:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: pip install openpyxl
+      - name: Setup rclone
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONFIG_CONTENT }}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          if "[gdrive1]" in decoded or "type = drive" in decoded:
+              open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded)
+          else:
+              open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(raw)
+          DEC
+          rclone listremotes
+      - name: Download xlsx
+        env:
+          XLSX_PATH: ${{ github.event.inputs.xlsx_path }}
+        run: |
+          mkdir -p work/xlsx work/out
+          rclone copyto "gdrive1:${XLSX_PATH}" "work/xlsx/source.xlsx" --progress
+          ls -la work/xlsx/
+      - name: Convert xlsx to text
+        env:
+          OUTPUT_TXT: ${{ github.event.inputs.output_txt }}
+        run: |
+          python3 - << 'PY'
+          import os, json
+          import openpyxl
+
+          wb = openpyxl.load_workbook("work/xlsx/source.xlsx", data_only=True)
+          sheets_out = []
+          lines = []
+          for sheet_name in wb.sheetnames:
+              ws = wb[sheet_name]
+              lines.append("=" * 70)
+              lines.append(f"SHEET: {sheet_name}")
+              lines.append("=" * 70)
+              sheet_data = []
+              for row in ws.iter_rows(values_only=True):
+                  vals = ["" if v is None else str(v).strip() for v in row]
+                  if any(vals):  # skip empty rows
+                      lines.append(" | ".join(vals))
+                      sheet_data.append(vals)
+              sheets_out.append({"sheet": sheet_name, "rows": sheet_data})
+              lines.append("")
+
+          os.makedirs("work/out", exist_ok=True)
+          txt_path = "work/out/context.txt"
+          with open(txt_path, "w", encoding="utf-8") as f:
+              f.write("\n".join(lines))
+          json_path = "work/out/context.json"
+          with open(json_path, "w", encoding="utf-8") as f:
+              json.dump({"sheets": sheets_out}, f, ensure_ascii=False, indent=2)
+
+          print(f"Converted {len(sheets_out)} sheets, {sum(len(s['rows']) for s in sheets_out)} rows")
+          for s in sheets_out:
+              print(f"  - {s['sheet']}: {len(s['rows'])} rows")
+          PY
+      - name: Upload result
+        env:
+          XLSX_PATH: ${{ github.event.inputs.xlsx_path }}
+          OUTPUT_TXT: ${{ github.event.inputs.output_txt }}
+        run: |
+          if [ -n "$OUTPUT_TXT" ]; then
+            rclone copyto work/out/context.txt "gdrive1:${OUTPUT_TXT}" --progress
+            echo "=== Uploaded to ${OUTPUT_TXT} ==="
+          else
+            # کنار همان فایل xlsx، با پسوند -context.txt
+            DIR=$(dirname "$XLSX_PATH")
+            BASE=$(basename "$XLSX_PATH" .xlsx)
+            rclone copyto work/out/context.txt "gdrive1:${DIR}/${BASE}-context.txt" --progress
+            rclone copyto work/out/context.json "gdrive1:${DIR}/${BASE}-context.json" --progress
+            echo "=== Uploaded to ${DIR}/${BASE}-context.txt ==="
+            rclone ls "gdrive1:${DIR}/" | tail -10 || true
+          fi
