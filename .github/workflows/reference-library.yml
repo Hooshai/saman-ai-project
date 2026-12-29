@@ -1,0 +1,68 @@
+name: Reference Library (BibTeX)
+"on":
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "add / list / search"
+        required: true
+        default: "list"
+      bibtex:
+        description: "BibTeX entry (for add)"
+        required: false
+        default: ""
+      query:
+        description: "Search query (for search)"
+        required: false
+        default: ""
+      library_path:
+        description: "BibTeX file path in Drive"
+        required: false
+        default: "openwebui/results/references/library.bib"
+jobs:
+  manage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup rclone
+        env: {RCLONE_CONF: "${{ secrets.RCLONE_CONFIG_CONTENT }}"}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded if "[gdrive1]" in decoded else raw)
+          DEC
+      - name: Manage library
+        env:
+          ACTION: ${{ github.event.inputs.action }}
+          BIBTEX: ${{ github.event.inputs.bibtex }}
+          QUERY: ${{ github.event.inputs.query }}
+          LIB_PATH: ${{ github.event.inputs.library_path }}
+        run: |
+          mkdir -p work/out
+          rclone copyto "gdrive1:${LIB_PATH}" work/library.bib 2>/dev/null || echo "" > work/library.bib
+          python3 - << 'PY'
+          import os, re
+          action = os.environ.get("ACTION","list")
+          bib = os.environ.get("BIBTEX","")
+          q = os.environ.get("QUERY","").lower()
+          lib = open("work/library.bib", encoding="utf-8").read() if os.path.exists("work/library.bib") else ""
+          if action == "add":
+              if bib.strip():
+                  lib = lib.rstrip() + "\n\n" + bib.strip() + "\n"
+                  open("work/out/library.bib","w",encoding="utf-8").write(lib)
+                  print("Added entry.")
+              else: print("No BibTeX provided.")
+          elif action == "list":
+              entries = re.findall(r"@\w+\{[^@]+", lib)
+              print(f"Total entries: {len(entries)}")
+              for e in entries[:20]: print(e[:200])
+          elif action == "search":
+              entries = re.findall(r"@\w+\{[^@]+", lib)
+              hits = [e for e in entries if q in e.lower()] if q else entries
+              print(f"Matches: {len(hits)}")
+              for e in hits[:20]: print(e[:300])
+          PY
+          rclone copy work/out "gdrive1:$(dirname "${LIB_PATH}")/" --progress || true
