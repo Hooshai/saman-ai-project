@@ -1,0 +1,59 @@
+name: Paleoclimate Reconstructor
+"on":
+  workflow_dispatch:
+    inputs:
+      data_json:
+        required: true
+        default: '{"clay_minerals":["smectite","illite","kaolinite","chlorite"],"palygorskite":true,"calcic":true,"climate":"udic_mesic","precip_mm":934,"temp_C":9.67}'
+      output_dir:
+        required: false
+        default: "openwebui/results/paleoclimate"
+jobs:
+  reconstruct:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup rclone
+        env: {RCLONE_CONF: "${{ secrets.RCLONE_CONFIG_CONTENT }}"}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded if "[gdrive1]" in decoded else raw)
+          DEC
+      - name: Reconstruct
+        env: {DATA: "${{ github.event.inputs.data_json }}"}
+        run: |
+          mkdir -p work/out
+          python3 - << 'PY'
+          import os, json
+          d = json.loads(os.environ.get("DATA","{}"))
+          clays = [c.lower() for c in d.get("clay_minerals", [])]
+          paly = d.get("palygorskite", False)
+          calcic = d.get("calcic", False)
+          precip = d.get("precip_mm", 0)
+          temp = d.get("temp_C", 0)
+          lines = ["=== Paleoclimate Reconstruction (rule-based) ===", f"Current climate: {d.get('climate','?')}, Precip={precip}mm, Temp={temp}C"]
+          lines.append("")
+          lines.append("Inferred past conditions:")
+          if "smectite" in clays and "kaolinite" in clays:
+              lines.append("- Smectite + Kaolinite → moderate weathering, seasonal wet-dry (semi-arid to sub-humid)")
+          if "illite" in clays:
+              lines.append("- Illite → weak to moderate weathering, often inherited from parent material")
+          if paly:
+              lines.append("- Palygorskite → arid/semi-arid conditions (dry climate, high evaporation) — likely relict or neoformed in dry phase")
+          if calcic:
+              lines.append("- Calcic horizon → semi-arid to arid, low leaching, CaCO3 accumulation")
+          if precip > 800:
+              lines.append("- High precipitation (Udic) → strong leaching, clay illuviation (Argillic)")
+          elif precip < 400:
+              lines.append("- Low precipitation (Aridic) → weak leaching, carbonate accumulation")
+          lines.append("")
+          lines.append("NOTE: This is a rule-based qualitative reconstruction. For quantitative paleoclimate, use δ13C/δ18O, phytoliths, or transfer functions.")
+          open("work/out/paleoclimate.txt","w").write("\n".join(lines))
+          print("\n".join(lines))
+          PY
+          rclone copy work/out "gdrive1:${{ github.event.inputs.output_dir }}/" --progress || true
