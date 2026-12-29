@@ -1,0 +1,44 @@
+name: Peer Review Simulator
+"on":
+  workflow_dispatch:
+    inputs:
+      manuscript_text:
+        required: true
+        default: "This manuscript describes argillic horizon development..."
+      output_dir:
+        required: false
+        default: "openwebui/results/peer-review"
+jobs:
+  simulate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup rclone
+        env: {RCLONE_CONF: "${{ secrets.RCLONE_CONFIG_CONTENT }}"}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded if "[gdrive1]" in decoded else raw)
+          DEC
+      - name: Simulate review
+        env: {TEXT: "${{ github.event.inputs.manuscript_text }}"}
+        run: |
+          mkdir -p work/out
+          cat > work/out/peer-review.md << 'EOF'
+# Peer Review Simulation (10-item checklist)
+1. Is the research question clearly stated?
+2. Are methods reproducible?
+3. Is the data analysis appropriate?
+4. Are results clearly presented?
+5. Is the discussion supported by data?
+6. Are citations adequate and accurate?
+7. Is the conclusion justified?
+8. Are figures/tables clear?
+9. Is the language appropriate?
+10. Are limitations acknowledged?
+EOF
+          rclone copy work/out "gdrive1:${{ github.event.inputs.output_dir }}/" --progress || true
