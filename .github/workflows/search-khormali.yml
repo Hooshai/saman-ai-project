@@ -1,0 +1,121 @@
+name: Search Khormali Sources
+"on":
+  workflow_dispatch:
+    inputs:
+      query:
+        description: "عبارت جستجو"
+        required: true
+        default: "clay coating"
+      max_results:
+        description: "حداکثر نتایج"
+        required: false
+        default: "15"
+      output_dir:
+        description: "پوشه خروجی در Drive"
+        required: false
+        default: "openwebui/results/پروفسور خرمالی/khormali-search"
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Setup rclone
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONFIG_CONTENT }}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          if "[gdrive1]" in decoded or "type = drive" in decoded:
+              open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded)
+          else:
+              open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(raw)
+          DEC
+          rclone listremotes
+      - name: Download Khormali articles index
+        run: |
+          mkdir -p work/search work/out
+          rclone copyto "gdrive1:openwebui/results/khormali-openalex/khormali-articles.json" work/search/khormali-articles.json --progress
+          rclone copyto "gdrive1:openwebui/results/khormali-scholar/soil-literature-report.txt" work/search/soil-literature-report.txt --progress 2>/dev/null || true
+          ls -la work/search/
+      - name: Search
+        env:
+          QUERY: ${{ github.event.inputs.query }}
+          MAX_RESULTS: ${{ github.event.inputs.max_results }}
+        run: |
+          python3 - << 'PY'
+          import os, json, re, sys, traceback
+          def log(*a): print(*a, flush=True)
+          try:
+              query = os.environ["QUERY"].strip().lower().replace('"', "").replace("'", "")
+              max_results = int(os.environ.get("MAX_RESULTS", "15") or 15)
+              if not query: raise RuntimeError("Empty query")
+              with open("work/search/khormali-articles.json", "r", encoding="utf-8") as f:
+                  data = json.load(f)
+              # Handle both list and dict structures
+              if isinstance(data, dict):
+                  items = data.get("results", data.get("articles", data.get("items", [])))
+              elif isinstance(data, list):
+                  items = data
+              else:
+                  items = []
+              log("total articles:", len(items))
+              q_tokens = [t for t in re.split(r"\s+", query) if t]
+              phrase = query
+              results = []
+              for it in items:
+                  title = str(it.get("title", "") or "").lower()
+                  abstract = str(it.get("abstract", "") or "").lower()
+                  year = str(it.get("publication_year", it.get("year", "")) or "")
+                  authors = it.get("authorships", it.get("authors", []))
+                  if isinstance(authors, list) and authors and isinstance(authors[0], dict):
+                      authors = ", ".join(a.get("author", {}).get("display_name", a.get("display_name", "")) for a in authors[:3])
+                  else:
+                      authors = str(authors)[:200]
+                  text = title + " " + abstract
+                  token_score = sum(1 for t in q_tokens if t in text)
+                  if token_score == 0: continue
+                  phrase_count = text.count(phrase)
+                  tf = sum(min(text.count(t), 5) for t in q_tokens)
+                  score = token_score * 10 + phrase_count * 10 + tf
+                  results.append({
+                      "title": it.get("title", ""),
+                      "year": year,
+                      "authors": authors,
+                      "doi": it.get("doi", ""),
+                      "score": score,
+                      "abstract": (it.get("abstract", "") or "")[:800]
+                  })
+              results.sort(key=lambda x: x["score"], reverse=True)
+              results = results[:max_results]
+              os.makedirs("work/out", exist_ok=True)
+              with open("work/out/search-results.json", "w", encoding="utf-8") as f:
+                  json.dump({"query": query, "count": len(results), "results": results}, f, ensure_ascii=False, indent=2)
+              lines = [f"Search: {query}", f"Results: {len(results)}", "=" * 60]
+              for i, r in enumerate(results, 1):
+                  lines.append(f"[{i}] {r['title']} ({r['year']}) | {r['authors']}")
+                  lines.append(f"    DOI: {r['doi']} | score: {r['score']}")
+                  lines.append(f"    {r['abstract'][:400]}")
+                  lines.append("")
+              with open("work/out/search-results.txt", "w", encoding="utf-8") as f:
+                  f.write("\n".join(lines))
+              log("DONE_SEARCH total:", len(results))
+          except Exception as e:
+              log("FATAL:", repr(e)); traceback.print_exc(); sys.exit(1)
+          PY
+      - name: Upload results
+        if: always()
+        env:
+          OUT_FOLDER: ${{ github.event.inputs.output_dir }}
+        run: |
+          rclone copy work/out "gdrive1:${OUT_FOLDER}/" --progress || true
+          echo "=== Uploaded ==="
+          rclone ls "gdrive1:${OUT_FOLDER}/" | tail -10 || true
