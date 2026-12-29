@@ -3,11 +3,9 @@ name: Discussion Enhancer
   workflow_dispatch:
     inputs:
       draft:
-        description: "متن اولیه Discussion"
         required: true
         default: "Clay coatings in Bt indicate illuviation..."
       topic:
-        description: "موضوع (برای جستجو)"
         required: false
         default: "argillic horizon clay coating"
       output_dir:
@@ -29,7 +27,7 @@ jobs:
           decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
           open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded if "[gdrive1]" in decoded else raw)
           DEC
-      - name: Save enhanced draft
+      - name: Enhance
         env:
           DRAFT: ${{ github.event.inputs.draft }}
           TOPIC: ${{ github.event.inputs.topic }}
@@ -41,12 +39,12 @@ jobs:
 $TOPIC
 ## Original Draft
 $DRAFT
-## Enhanced Version (structure)
-- Paragraph 1: Key finding + comparison to literature (cite Khormali et al. 2003; Stoops 2018)
+## Enhanced Structure
+- Paragraph 1: Key finding + comparison to literature (Khormali et al. 2003; Stoops 2018)
 - Paragraph 2: Mechanism (illuviation, calcification) + supporting data (XRD, micromorphology)
 - Paragraph 3: Paleoclimate / pedogenesis implications
 - Paragraph 4: Limitations & future work
 ## Suggested Citations
-- Use Search Khormali / Search Stoops 2018 / Search Soil Key to find references
+- Use Search Khormali / Search Stoops 2018 / Search Soil Key
 EOF
           rclone copy work/out "gdrive1:${{ github.event.inputs.output_dir }}/" --progress || true
