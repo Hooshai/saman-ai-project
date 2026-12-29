@@ -5,11 +5,11 @@ name: Search Khormali Sources
       query:
         description: "عبارت جستجو"
         required: true
-        default: "clay coating"
+        default: "clay coating argillic Bt horizon Iran micromorphology"
       max_results:
         description: "حداکثر نتایج"
         required: false
-        default: "15"
+        default: "20"
       output_dir:
         description: "پوشه خروجی در Drive"
         required: false
@@ -44,9 +44,8 @@ jobs:
         run: |
           mkdir -p work/search work/out
           rclone copyto "gdrive1:openwebui/results/khormali-openalex/khormali-articles.json" work/search/khormali-articles.json --progress
-          rclone copyto "gdrive1:openwebui/results/khormali-scholar/soil-literature-report.txt" work/search/soil-literature-report.txt --progress 2>/dev/null || true
           ls -la work/search/
-      - name: Search
+      - name: Search (OR + boost)
         env:
           QUERY: ${{ github.event.inputs.query }}
           MAX_RESULTS: ${{ github.event.inputs.max_results }}
@@ -56,11 +55,10 @@ jobs:
           def log(*a): print(*a, flush=True)
           try:
               query = os.environ["QUERY"].strip().lower().replace('"', "").replace("'", "")
-              max_results = int(os.environ.get("MAX_RESULTS", "15") or 15)
+              max_results = int(os.environ.get("MAX_RESULTS", "20") or 20)
               if not query: raise RuntimeError("Empty query")
               with open("work/search/khormali-articles.json", "r", encoding="utf-8") as f:
                   data = json.load(f)
-              # Handle both list and dict structures
               if isinstance(data, dict):
                   items = data.get("results", data.get("articles", data.get("items", [])))
               elif isinstance(data, list):
@@ -68,7 +66,7 @@ jobs:
               else:
                   items = []
               log("total articles:", len(items))
-              q_tokens = [t for t in re.split(r"\s+", query) if t]
+              q_tokens = [t for t in re.split(r"\s+", query) if t and len(t) > 2]
               phrase = query
               results = []
               for it in items:
@@ -81,11 +79,15 @@ jobs:
                   else:
                       authors = str(authors)[:200]
                   text = title + " " + abstract
+                  # OR scoring: each token gives points independently
                   token_score = sum(1 for t in q_tokens if t in text)
                   if token_score == 0: continue
                   phrase_count = text.count(phrase)
                   tf = sum(min(text.count(t), 5) for t in q_tokens)
-                  score = token_score * 10 + phrase_count * 10 + tf
+                  title_boost = sum(2 for t in q_tokens if t in title)
+                  # boost if author includes Khormali
+                  author_boost = 5 if "khormali" in authors.lower() else 0
+                  score = token_score * 10 + phrase_count * 15 + tf + title_boost * 5 + author_boost
                   results.append({
                       "title": it.get("title", ""),
                       "year": year,
