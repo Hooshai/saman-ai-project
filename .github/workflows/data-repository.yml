@@ -1,0 +1,62 @@
+name: Data Repository
+"on":
+  workflow_dispatch:
+    inputs:
+      action:
+        required: true
+        default: "list"
+      data_path:
+        required: false
+        default: ""
+      metadata:
+        required: false
+        default: "{}"
+      repo_path:
+        required: false
+        default: "openwebui/results/data-repository/index.json"
+jobs:
+  manage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup rclone
+        env: {RCLONE_CONF: "${{ secrets.RCLONE_CONFIG_CONTENT }}"}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded if "[gdrive1]" in decoded else raw)
+          DEC
+      - name: Manage
+        env:
+          ACTION: ${{ github.event.inputs.action }}
+          DATA_PATH: ${{ github.event.inputs.data_path }}
+          METADATA: ${{ github.event.inputs.metadata }}
+          REPO_PATH: ${{ github.event.inputs.repo_path }}
+        run: |
+          mkdir -p work/out
+          rclone copyto "gdrive1:${REPO_PATH}" work/index.json 2>/dev/null || echo '{"entries":[]}' > work/index.json
+          python3 - << 'PY'
+          import os, json, datetime
+          path = "work/index.json"
+          try:
+              idx = json.load(open(path, encoding="utf-8"))
+          except Exception:
+              idx = {"entries": []}
+          action = os.environ.get("ACTION", "list")
+          if action == "add" and os.environ.get("DATA_PATH"):
+              meta = json.loads(os.environ.get("METADATA", "{}") or "{}")
+              idx["entries"].append({
+                  "path": os.environ["DATA_PATH"],
+                  "metadata": meta,
+                  "added": datetime.datetime.now().isoformat(),
+              })
+              json.dump(idx, open(path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+              print("Added:", os.environ["DATA_PATH"])
+          else:
+              print(json.dumps(idx, ensure_ascii=False, indent=2)[:3000])
+          PY
+          rclone copy work/index.json "gdrive1:$(dirname "${REPO_PATH}")/" --progress || true
