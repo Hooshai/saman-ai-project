@@ -1,0 +1,58 @@
+name: PDF Full Text Search
+"on":
+  workflow_dispatch:
+    inputs:
+      pdf_path:
+        required: true
+        default: "openwebui/results/پروفسور خرمالی/Keys-to-Soil-Taxonomy.pdf"
+      query:
+        required: true
+        default: "argillic horizon"
+      output_dir:
+        required: false
+        default: "openwebui/results/pdf-search"
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11"}
+      - run: pip install pymupdf
+      - name: Setup rclone
+        env: {RCLONE_CONF: "${{ secrets.RCLONE_CONFIG_CONTENT }}"}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded if "[gdrive1]" in decoded else raw)
+          DEC
+      - name: Search full text
+        env:
+          PDF_PATH: ${{ github.event.inputs.pdf_path }}
+          QUERY: ${{ github.event.inputs.query }}
+        run: |
+          mkdir -p work/out
+          rclone copyto "gdrive1:${PDF_PATH}" work/source.pdf --progress
+          python3 - << 'PY'
+          import os, fitz, re
+          q = os.environ["QUERY"].lower()
+          doc = fitz.open("work/source.pdf")
+          hits = []
+          for i, page in enumerate(doc, 1):
+              text = page.get_text("text") or ""
+              if q in text.lower():
+                  # extract snippets around matches
+                  idx = text.lower().find(q)
+                  snippet = text[max(0, idx-150): idx+200].replace("\n", " ")
+                  hits.append({"page": i, "snippet": snippet})
+          out = [f"Query: {q}", f"Hits: {len(hits)}", "=" * 60]
+          for h in hits[:30]:
+              out.append(f"[p{h['page']}] {h['snippet'][:250]}")
+          open("work/out/pdf-search.txt","w",encoding="utf-8").write("\n".join(out))
+          print("\n".join(out[:20]))
+          PY
+          rclone copy work/out "gdrive1:${{ github.event.inputs.output_dir }}/" --progress || true
