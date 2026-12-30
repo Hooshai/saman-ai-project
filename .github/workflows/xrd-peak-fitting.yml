@@ -62,12 +62,15 @@ jobs:
               return a * np.exp(-0.5*((x-mu)/sigma)**2)
           results = []
           for p in peaks:
-              x0, x1 = max(0, p-10), min(len(tt), p+11)
+              tth = float(tt[p])
+              if tth < 3 or tth > 26: continue
+              x0, x1 = max(0, p-8), min(len(tt), p+9)
               try:
-                  popt, _ = curve_fit(gauss, tt[x0:x1], ii[x0:x1], p0=[ii[p], tt[p], 0.1], maxfev=5000)
-                  center = float(popt[1])
+                  popt, _ = curve_fit(gauss, tt[x0:x1], ii[x0:x1], p0=[ii[p], tth, 0.1], bounds=([0, tth-0.5, 0.01], [1e6, tth+0.5, 0.5]), maxfev=5000)
+                  center = float(popt[1]); sigma = float(abs(popt[2]))
+                  if sigma < 0.01 or sigma > 0.5: continue
                   d = wl / (2*math.sin(math.radians(center/2)))
-                  results.append({"fitted_2theta": round(center, 4), "d": round(d, 3), "height": round(float(popt[0]), 1), "sigma": round(float(abs(popt[2])), 4)})
+                  results.append({"fitted_2theta": round(center, 4), "d": round(d, 3), "height": round(float(popt[0]), 1), "sigma": round(sigma, 4)})
               except Exception:
                   continue
           results.sort(key=lambda r: r["height"], reverse=True)
