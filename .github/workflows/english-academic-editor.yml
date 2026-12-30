@@ -1,0 +1,44 @@
+name: English Academic Editor
+"on":
+  workflow_dispatch:
+    inputs:
+      text:
+        required: true
+        default: "The clay coatings in Bt indicate illuviation process."
+      output_dir:
+        required: false
+        default: "openwebui/results/english-edited"
+jobs:
+  edit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup rclone
+        env: {RCLONE_CONF: "${{ secrets.RCLONE_CONFIG_CONTENT }}"}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded if "[gdrive1]" in decoded else raw)
+          DEC
+      - name: Basic academic edits
+        env: {TEXT: "${{ github.event.inputs.text }}"}
+        run: |
+          mkdir -p work/out
+          python3 - << 'PY'
+          import os, re
+          t = os.environ.get("TEXT", "")
+          # Basic replacements
+          fixes = {
+              "illuviation process": "illuviation",
+              "clay coatings in Bt": "clay coatings within the Bt horizon",
+          }
+          for a, b in fixes.items():
+              t = re.sub(re.escape(a), b, t, flags=re.IGNORECASE)
+          open("work/out/english-edited.txt","w",encoding="utf-8").write(t)
+          print(t)
+          PY
+          rclone copy work/out "gdrive1:${{ github.event.inputs.output_dir }}/" --progress || true
