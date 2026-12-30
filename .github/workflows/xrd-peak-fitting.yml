@@ -1,0 +1,81 @@
+name: XRD Peak Fitting
+"on":
+  workflow_dispatch:
+    inputs:
+      uxd_path:
+        required: true
+        default: "openwebui/results/p2/کانی شناسی/3 K.UXD"
+      output_dir:
+        required: false
+        default: "openwebui/results/xrd-fitting"
+jobs:
+  fit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11"}
+      - run: pip install numpy scipy matplotlib
+      - name: Setup rclone
+        env: {RCLONE_CONF: "${{ secrets.RCLONE_CONFIG_CONTENT }}"}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded if "[gdrive1]" in decoded else raw)
+          DEC
+      - name: Fit peaks
+        env: {UXD_PATH: "${{ github.event.inputs.uxd_path }}"}
+        run: |
+          mkdir -p work/out
+          rclone copyto "gdrive1:${UXD_PATH}" work/source.uxd --progress
+          python3 - << 'PY'
+          import os, math, json
+          import numpy as np
+          from scipy.signal import find_peaks
+          from scipy.optimize import curve_fit
+          # پارس UXD
+          lines = open("work/source.uxd", encoding="utf-8", errors="replace").readlines()
+          hdr, ds = {}, None
+          for i, l in enumerate(lines):
+              s = l.strip()
+              if s.startswith("_") and "=" in s:
+                  k, v = s.split("=", 1); hdr[k.strip()] = v.strip().strip("'")
+              elif s and not s.startswith("_") and not s.startswith(";"):
+                  p = s.split()
+                  if len(p) >= 2:
+                      try: float(p[0]); float(p[1]); ds = i; break
+                      except: pass
+          tt, ii = [], []
+          for l in lines[ds:]:
+              p = l.strip().split()
+              if len(p) >= 2:
+                  try: tt.append(float(p[0])); ii.append(float(p[1]))
+                  except: pass
+          tt, ii = np.array(tt), np.array(ii)
+          wl = float(hdr.get("_WL1", "1.5406"))
+          peaks, _ = find_peaks(ii, prominence=max(10, ii.max()*0.03), distance=5)
+          def gauss(x, a, mu, sigma):
+              return a * np.exp(-0.5*((x-mu)/sigma)**2)
+          results = []
+          for p in peaks:
+              x0, x1 = max(0, p-10), min(len(tt), p+11)
+              try:
+                  popt, _ = curve_fit(gauss, tt[x0:x1], ii[x0:x1], p0=[ii[p], tt[p], 0.1], maxfev=5000)
+                  center = float(popt[1])
+                  d = wl / (2*math.sin(math.radians(center/2)))
+                  results.append({"fitted_2theta": round(center, 4), "d": round(d, 3), "height": round(float(popt[0]), 1), "sigma": round(float(abs(popt[2])), 4)})
+              except Exception:
+                  continue
+          results.sort(key=lambda r: r["height"], reverse=True)
+          out = ["=== XRD Peak Fitting (Gaussian) ===", f"wavelength={wl}Å", f"fitted_peaks={len(results)}", ""]
+          for r in results[:20]:
+              out.append(f"  2θ={r['fitted_2theta']}° | d={r['d']}Å | H={r['height']} | σ={r['sigma']}")
+          json.dump(results, open("work/out/xrd-fitting.json", "w"), ensure_ascii=False, indent=2)
+          open("work/out/xrd-fitting.txt", "w", encoding="utf-8").write("\n".join(out))
+          print("\n".join(out[:30]))
+          PY
+          rclone copy work/out "gdrive1:${{ github.event.inputs.output_dir }}/" --progress || true
