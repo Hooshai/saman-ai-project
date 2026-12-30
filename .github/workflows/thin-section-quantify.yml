@@ -1,0 +1,61 @@
+name: Thin Section Quantify
+"on":
+  workflow_dispatch:
+    inputs:
+      image_path:
+        required: true
+        default: "openwebui/results/p2/تصاویر میکرومورفولوژی/P2-Bt.jpg"
+      output_dir:
+        required: false
+        default: "openwebui/results/thin-quantify"
+jobs:
+  quantify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11"}
+      - run: pip install pillow numpy scikit-image
+      - name: Setup rclone
+        env: {RCLONE_CONF: "${{ secrets.RCLONE_CONFIG_CONTENT }}"}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded if "[gdrive1]" in decoded else raw)
+          DEC
+      - name: Quantify
+        env: {IMG: "${{ github.event.inputs.image_path }}"}
+        run: |
+          mkdir -p work/out
+          rclone copyto "gdrive1:${IMG}" work/source.jpg --progress
+          python3 - << 'PY'
+          from PIL import Image
+          import numpy as np, json
+          from skimage.filters import threshold_otsu
+          from skimage.measure import label, regionprops
+          img = Image.open("work/source.jpg").convert("L")
+          arr = np.array(img)
+          th = threshold_otsu(arr)
+          mask = arr < th  # dark areas (voids?)
+          labeled = label(mask)
+          props = regionprops(labeled)
+          areas = sorted([p.area for p in props], reverse=True)
+          total = arr.size
+          porosity = mask.sum() / total * 100
+          out = {
+              "image_size": img.size,
+              "otsu_threshold": int(th),
+              "porosity_percent": round(float(porosity), 2),
+              "dark_regions_count": len(areas),
+              "top10_areas_px": [int(a) for a in areas[:10]],
+              "note": "Basic dark-region quantification (proxy for voids/organic matter). For accurate b-fabric/porosity, use point counting in ImageJ."
+          }
+          json.dump(out, open("work/out/thin-quantify.json","w"), indent=2)
+          open("work/out/thin-quantify.txt","w").write("\n".join(f"{k}: {v}" for k,v in out.items()))
+          print(out)
+          PY
+          rclone copy work/out "gdrive1:${{ github.event.inputs.output_dir }}/" --progress || true
