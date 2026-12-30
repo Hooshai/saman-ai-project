@@ -1,0 +1,58 @@
+name: Review Matrix
+"on":
+  workflow_dispatch:
+    inputs:
+      action:
+        required: true
+        default: "list"
+      paper_title:
+        required: false
+        default: ""
+      topic:
+        required: false
+        default: ""
+      finding:
+        required: false
+        default: ""
+      matrix_path:
+        required: false
+        default: "openwebui/results/review-matrix/matrix.csv"
+jobs:
+  manage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup rclone
+        env: {RCLONE_CONF: "${{ secrets.RCLONE_CONFIG_CONTENT }}"}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded if "[gdrive1]" in decoded else raw)
+          DEC
+      - name: Manage matrix
+        env:
+          ACTION: ${{ github.event.inputs.action }}
+          TITLE: ${{ github.event.inputs.paper_title }}
+          TOPIC: ${{ github.event.inputs.topic }}
+          FINDING: ${{ github.event.inputs.finding }}
+          MATRIX: ${{ github.event.inputs.matrix_path }}
+        run: |
+          mkdir -p work/out
+          rclone copyto "gdrive1:${MATRIX}" work/matrix.csv 2>/dev/null || printf "paper_title,topic,finding\n" > work/matrix.csv
+          python3 - << 'PY'
+          import os, csv
+          path = "work/matrix.csv"
+          action = os.environ.get("ACTION", "list")
+          if action == "add" and os.environ.get("TITLE"):
+              with open(path, "a", newline="", encoding="utf-8") as f:
+                  w = csv.writer(f)
+                  w.writerow([os.environ.get("TITLE",""), os.environ.get("TOPIC",""), os.environ.get("FINDING","")])
+              print("Added row.")
+          else:
+              print(open(path, encoding="utf-8").read()[:3000])
+          PY
+          rclone copy work/matrix.csv "gdrive1:$(dirname "${MATRIX}")/" --progress || true
