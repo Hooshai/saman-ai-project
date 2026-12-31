@@ -1,5 +1,5 @@
 name: Auto Apply Reviewer Comments
-"on":
+on:
   workflow_dispatch:
     inputs:
       drive_path:
