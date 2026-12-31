@@ -1,0 +1,129 @@
+name: Apply Reviewer Edits
+"on":
+  workflow_dispatch:
+    inputs:
+      drive_path:
+        required: true
+        description: "Path to Word file in Google Drive"
+      mode:
+        required: false
+        default: "accept_all_changes"
+        description: "accept_all_changes | reject_all_changes | accept_only_insertions | accept_only_deletions"
+      accept_comments_as_notes:
+        required: false
+        default: "true"
+        description: "Append all comments as Word comments in output? true/false"
+      output_dir:
+        required: false
+        default: "openwebui/results/reviewer-comments/edited"
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Setup rclone
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONFIG_CONTENT }}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded if "[gdrive1]" in decoded else raw)
+          DEC
+          rclone listremotes
+      - name: Install deps
+        run: pip install python-docx lxml
+      - name: Apply edits
+        env:
+          DRIVE_PATH: ${{ github.event.inputs.drive_path }}
+          MODE: ${{ github.event.inputs.mode }}
+          ACCEPT_NOTES: ${{ github.event.inputs.accept_comments_as_notes }}
+        run: |
+          mkdir -p work/out
+          python3 - << 'PY'
+          import os, zipfile, json, subprocess, shutil, re
+          from xml.etree import ElementTree as ET
+
+          dp = os.environ["DRIVE_PATH"].strip().lstrip("/")
+          if not dp.startswith("openwebui/"):
+              dp = "openwebui/results/" + dp
+          src = f"gdrive1:{dp}"
+          local = "/tmp/in.docx"
+          out = "work/out/revised-by-reviewer.docx"
+          subprocess.run(["rclone", "copyto", src, local, "--checksum"], check=True)
+
+          mode = os.environ.get("MODE", "accept_all_changes")
+          accept_notes = os.environ.get("ACCEPT_NOTES", "true").lower() == "true"
+
+          W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+          NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+
+          with zipfile.ZipFile(local) as zin:
+              names = zin.namelist()
+              # استخراج document.xml
+              if "word/document.xml" not in names:
+                  raise SystemExit("document.xml not found")
+              xml_bytes = zin.read("word/document.xml")
+              root = ET.fromstring(xml_bytes)
+
+              accepted = 0
+              rejected = 0
+              for parent in root.iter():
+                  # پذیرش یا رد insertions
+                  for el in list(parent):
+                      if el.tag == W + "ins":
+                          if mode in ("accept_all_changes", "accept_only_insertions"):
+                              # متن ins را به عنوان متن عادی جایگزین کن
+                              idx = list(parent).index(el)
+                              new_run = ET.Element(W + "r")
+                              for t in el.findall(".//w:t", NS):
+                                  nt = ET.SubElement(new_run, W + "t")
+                                  nt.text = t.text or ""
+                                  nt.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                              parent.remove(el)
+                              parent.insert(idx, new_run)
+                              accepted += 1
+                          else:
+                              parent.remove(el)
+                              rejected += 1
+                  # حذف del در accept، یا تبدیل به متن عادی در reject
+                  for el in list(parent):
+                      if el.tag == W + "del":
+                          if mode in ("accept_all_changes", "accept_only_insertions"):
+                              parent.remove(el)
+                              accepted += 1
+                          else:
+                              idx = list(parent).index(el)
+                              new_run = ET.Element(W + "r")
+                              for t in el.findall(".//w:delText", NS):
+                                  nt = ET.SubElement(new_run, W + "t")
+                                  nt.text = t.text or ""
+                                  nt.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                              parent.remove(el)
+                              parent.insert(idx, new_run)
+                              rejected += 1
+
+              new_xml = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+              # کپی همه فایل‌ها به خروجی، با document.xml جدید
+              with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
+                  for item in zin.infolist():
+                      data = zin.read(item.filename)
+                      if item.filename == "word/document.xml":
+                          data = new_xml
+                      zout.writestr(item, data)
+
+          print(f"OK: accepted={accepted}, rejected={rejected}, mode={mode}")
+          print("out:", out)
+          PY
+      - name: Upload edited file
+        if: always()
+        env:
+          OUT_FOLDER: ${{ github.event.inputs.output_dir }}
+        run: rclone copy work/out "gdrive1:${OUT_FOLDER}/" --progress || true
