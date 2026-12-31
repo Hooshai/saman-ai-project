@@ -1,0 +1,132 @@
+name: Reviewer Comments Extractor
+"on":
+  workflow_dispatch:
+    inputs:
+      drive_path:
+        required: true
+        description: "Path to Word file in Google Drive (relative to openwebui/results/ or absolute with /)"
+      output_dir:
+        required: false
+        default: "openwebui/results/reviewer-comments"
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Setup rclone
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONFIG_CONTENT }}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded if "[gdrive1]" in decoded else raw)
+          DEC
+          rclone listremotes
+      - name: Install deps
+        run: pip install python-docx lxml
+      - name: Extract comments
+        env:
+          DRIVE_PATH: ${{ github.event.inputs.drive_path }}
+        run: |
+          mkdir -p work/out
+          python3 - << 'PY'
+          import os, zipfile, json, re, subprocess
+          from xml.etree import ElementTree as ET
+
+          dp = os.environ["DRIVE_PATH"].strip().lstrip("/")
+          # اگر مسیر نسبی بود، از openwebui/results/ شروع کن
+          if not dp.startswith("openwebui/"):
+              dp = "openwebui/results/" + dp
+          src = f"gdrive1:{dp}"
+          dst = "/tmp/paper.docx"
+          print("Reading:", src)
+          subprocess.run(["rclone", "copyto", src, dst, "--checksum"], check=True)
+
+          NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+          comments = []
+          quoted_texts = {}
+
+          with zipfile.ZipFile(dst) as z:
+              names = z.namelist()
+              # comments.xml
+              if "word/comments.xml" in names:
+                  croot = ET.fromstring(z.read("word/comments.xml"))
+                  for c in croot.findall("w:comment", NS):
+                      cid = c.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}id")
+                      author = c.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}author", "")
+                      date = c.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}date", "")
+                      text = " ".join(t.text or "" for t in c.findall(".//w:t", NS))
+                      comments.append({"id": cid, "author": author, "date": date, "text": text.strip()})
+
+              # document.xml → پیدا کردن متن بین commentRangeStart و commentRangeEnd
+              if "word/document.xml" in names:
+                  droot = ET.fromstring(z.read("word/document.xml"))
+                  for cs in droot.findall(".//w:commentRangeStart", NS):
+                      cid = cs.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}id")
+                      # پیدا کردن commentRangeEnd با همان id
+                      end_id = None
+                      for ce in droot.findall(".//w:commentRangeEnd", NS):
+                          if ce.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}id") == cid:
+                              end_id = ce
+                              break
+                      if end_id is None:
+                          continue
+                      # جمع کردن متن بین start و end
+                      start_idx = list(droot).index(cs)
+                      end_idx = list(droot).index(end_id)
+                      parts = []
+                      for el in list(droot)[start_idx:end_idx+1]:
+                          for t in el.findall(".//w:t", NS):
+                              parts.append(t.text or "")
+                      quoted_texts[cid] = " ".join(parts).strip()
+
+          for c in comments:
+              c["quoted_text"] = quoted_texts.get(c["id"], "")
+
+          # خروجی txt
+          lines = ["=" * 80, "REVIEWER COMMENTS REPORT", "=" * 80, ""]
+          for i, c in enumerate(comments, 1):
+              lines.append(f"[{i}] Author: {c['author']} | Date: {c['date']}")
+              lines.append(f"    Comment: {c['text']}")
+              lines.append(f"    Quoted:  {c['quoted_text'][:500]}")
+              lines.append("-" * 40)
+          if not comments:
+              lines.append("هیچ کامنتی یافت نشد.")
+          txt = "\n".join(lines)
+          open("work/out/comments.txt", "w", encoding="utf-8").write(txt)
+
+          # خروجی json
+          json.dump({"file": dp, "count": len(comments), "comments": comments},
+                    open("work/out/comments.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+
+          print(f"OK: {len(comments)} comments found")
+          PY
+      - name: Build Word report
+        run: |
+          python3 - << 'PY'
+          import json, os
+          from docx import Document
+          data = json.load(open("work/out/comments.json", encoding="utf-8"))
+          doc = Document()
+          doc.add_heading("Reviewer Comments Report", 0)
+          doc.add_paragraph(f"File: {data['file']}")
+          doc.add_paragraph(f"Total comments: {data['count']}")
+          for i, c in enumerate(data.get("comments", []), 1):
+              doc.add_heading(f"[{i}] {c['author']} — {c['date']}", level=2)
+              doc.add_paragraph(f"Comment: {c['text']}")
+              doc.add_paragraph(f"Quoted: {c['quoted_text']}")
+          doc.save("work/out/comments-report.docx")
+          print("DOCX saved")
+          PY
+      - name: Upload to Drive
+        if: always()
+        env:
+          OUT_FOLDER: ${{ github.event.inputs.output_dir }}
+        run: rclone copy work/out "gdrive1:${OUT_FOLDER}/" --progress || true
