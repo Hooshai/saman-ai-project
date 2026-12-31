@@ -37,11 +37,10 @@ jobs:
         run: |
           mkdir -p work/out
           python3 - << 'PY'
-          import os, zipfile, json, re, subprocess
+          import os, zipfile, json, subprocess
           from xml.etree import ElementTree as ET
 
           dp = os.environ["DRIVE_PATH"].strip().lstrip("/")
-          # اگر مسیر نسبی بود، از openwebui/results/ شروع کن
           if not dp.startswith("openwebui/"):
               dp = "openwebui/results/" + dp
           src = f"gdrive1:{dp}"
@@ -50,47 +49,46 @@ jobs:
           subprocess.run(["rclone", "copyto", src, dst, "--checksum"], check=True)
 
           NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+          W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
           comments = []
           quoted_texts = {}
 
           with zipfile.ZipFile(dst) as z:
               names = z.namelist()
-              # comments.xml
               if "word/comments.xml" in names:
                   croot = ET.fromstring(z.read("word/comments.xml"))
                   for c in croot.findall("w:comment", NS):
-                      cid = c.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}id")
-                      author = c.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}author", "")
-                      date = c.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}date", "")
+                      cid = c.get(W + "id")
+                      author = c.get(W + "author", "")
+                      date = c.get(W + "date", "")
                       text = " ".join(t.text or "" for t in c.findall(".//w:t", NS))
                       comments.append({"id": cid, "author": author, "date": date, "text": text.strip()})
 
-              # document.xml → پیدا کردن متن بین commentRangeStart و commentRangeEnd
               if "word/document.xml" in names:
                   droot = ET.fromstring(z.read("word/document.xml"))
-                  for cs in droot.findall(".//w:commentRangeStart", NS):
-                      cid = cs.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}id")
-                      # پیدا کردن commentRangeEnd با همان id
-                      end_id = None
-                      for ce in droot.findall(".//w:commentRangeEnd", NS):
-                          if ce.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}id") == cid:
-                              end_id = ce
-                              break
-                      if end_id is None:
-                          continue
-                      # جمع کردن متن بین start و end
-                      start_idx = list(droot).index(cs)
-                      end_idx = list(droot).index(end_id)
-                      parts = []
-                      for el in list(droot)[start_idx:end_idx+1]:
-                          for t in el.findall(".//w:t", NS):
-                              parts.append(t.text or "")
+                  # پیمایش خطی همه المان‌ها (هر عمقی) و جمع کردن متن بین start/end برای هر comment
+                  active = set()
+                  buffers = {}
+                  for el in droot.iter():
+                      tag = el.tag
+                      if tag == W + "commentRangeStart":
+                          cid = el.get(W + "id")
+                          active.add(cid)
+                          buffers.setdefault(cid, [])
+                      elif tag == W + "commentRangeEnd":
+                          cid = el.get(W + "id")
+                          if cid in active:
+                              active.discard(cid)
+                      elif tag == W + "t":
+                          txt = el.text or ""
+                          for cid in active:
+                              buffers.setdefault(cid, []).append(txt)
+                  for cid, parts in buffers.items():
                       quoted_texts[cid] = " ".join(parts).strip()
 
           for c in comments:
               c["quoted_text"] = quoted_texts.get(c["id"], "")
 
-          # خروجی txt
           lines = ["=" * 80, "REVIEWER COMMENTS REPORT", "=" * 80, ""]
           for i, c in enumerate(comments, 1):
               lines.append(f"[{i}] Author: {c['author']} | Date: {c['date']}")
@@ -99,10 +97,8 @@ jobs:
               lines.append("-" * 40)
           if not comments:
               lines.append("هیچ کامنتی یافت نشد.")
-          txt = "\n".join(lines)
-          open("work/out/comments.txt", "w", encoding="utf-8").write(txt)
+          open("work/out/comments.txt", "w", encoding="utf-8").write("\n".join(lines))
 
-          # خروجی json
           json.dump({"file": dp, "count": len(comments), "comments": comments},
                     open("work/out/comments.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 
@@ -111,7 +107,7 @@ jobs:
       - name: Build Word report
         run: |
           python3 - << 'PY'
-          import json, os
+          import json
           from docx import Document
           data = json.load(open("work/out/comments.json", encoding="utf-8"))
           doc = Document()
