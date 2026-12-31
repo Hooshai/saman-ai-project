@@ -30,8 +30,8 @@ jobs:
           DEC
           rclone listremotes
       - name: Install deps
-        run: pip install python-docx lxml
-      - name: Extract comments
+        run: pip install python-docx lxml openpyxl
+      - name: Extract comments and changes
         env:
           DRIVE_PATH: ${{ github.event.inputs.drive_path }}
         run: |
@@ -50,11 +50,16 @@ jobs:
 
           NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
           W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
           comments = []
           quoted_texts = {}
+          page_of_comment = {}
+          changes = []
 
           with zipfile.ZipFile(dst) as z:
               names = z.namelist()
+
+              # ---- comments.xml ----
               if "word/comments.xml" in names:
                   croot = ET.fromstring(z.read("word/comments.xml"))
                   for c in croot.findall("w:comment", NS):
@@ -62,47 +67,119 @@ jobs:
                       author = c.get(W + "author", "")
                       date = c.get(W + "date", "")
                       text = " ".join(t.text or "" for t in c.findall(".//w:t", NS))
-                      comments.append({"id": cid, "author": author, "date": date, "text": text.strip()})
+                      comments.append({
+                          "id": cid, "author": author, "date": date,
+                          "text": text.strip(), "quoted_text": "", "page": None
+                      })
 
+              # ---- document.xml ----
               if "word/document.xml" in names:
                   droot = ET.fromstring(z.read("word/document.xml"))
-                  # پیمایش خطی همه المان‌ها (هر عمقی) و جمع کردن متن بین start/end برای هر comment
-                  active = set()
+
+                  # walk: جمع‌آوری quoted text + شمارش page breaks برای صفحه
+                  active_cids = set()
                   buffers = {}
+                  page = 1
+                  cid_page_candidate = {}
                   for el in droot.iter():
                       tag = el.tag
-                      if tag == W + "commentRangeStart":
+                      if tag == W + "lastRenderedPageBreak" or tag == W + "br":
+                          # page break
+                          typ = el.get(W + "type")
+                          if typ == "page" or tag == W + "lastRenderedPageBreak":
+                              page += 1
+                      elif tag == W + "commentRangeStart":
                           cid = el.get(W + "id")
-                          active.add(cid)
+                          active_cids.add(cid)
                           buffers.setdefault(cid, [])
+                          if cid not in cid_page_candidate:
+                              cid_page_candidate[cid] = page
                       elif tag == W + "commentRangeEnd":
                           cid = el.get(W + "id")
-                          if cid in active:
-                              active.discard(cid)
+                          active_cids.discard(cid)
                       elif tag == W + "t":
                           txt = el.text or ""
-                          for cid in active:
+                          for cid in active_cids:
                               buffers.setdefault(cid, []).append(txt)
+
+                      # ---- Track changes ----
+                      if tag == W + "ins":
+                          author = el.get(W + "author", "")
+                          date = el.get(W + "date", "")
+                          txt = "".join(t.text or "" for t in el.findall(".//w:t", NS))
+                          if txt.strip():
+                              changes.append({
+                                  "type": "insertion", "author": author, "date": date,
+                                  "text": txt.strip(), "page": page
+                              })
+                      elif tag == W + "del":
+                          author = el.get(W + "author", "")
+                          date = el.get(W + "date", "")
+                          txt = "".join(t.text or "" for t in el.findall(".//w:delText", NS))
+                          if txt.strip():
+                              changes.append({
+                                  "type": "deletion", "author": author, "date": date,
+                                  "text": txt.strip(), "page": page
+                              })
+
                   for cid, parts in buffers.items():
                       quoted_texts[cid] = " ".join(parts).strip()
+                  for cid, pg in cid_page_candidate.items():
+                      page_of_comment[cid] = pg
 
+          # merge
           for c in comments:
               c["quoted_text"] = quoted_texts.get(c["id"], "")
+              c["page"] = page_of_comment.get(c["id"])
 
-          lines = ["=" * 80, "REVIEWER COMMENTS REPORT", "=" * 80, ""]
+          # خروجی txt
+          lines = ["=" * 80, "REVIEWER COMMENTS REPORT", "=" * 80,
+                   f"File: {dp}", f"Total comments: {len(comments)}",
+                   f"Total changes: {len(changes)}", ""]
           for i, c in enumerate(comments, 1):
-              lines.append(f"[{i}] Author: {c['author']} | Date: {c['date']}")
-              lines.append(f"    Comment: {c['text']}")
-              lines.append(f"    Quoted:  {c['quoted_text'][:500]}")
+              lines.append(f"[{i}] Author: {c['author']} | Date: {c['date']} | Page: {c['page']}")
+              lines.append(f"    Comment: {c['text'] if c['text'] else '(empty)'}")
+              lines.append(f"    Quoted:  {c['quoted_text'][:600]}")
               lines.append("-" * 40)
           if not comments:
               lines.append("هیچ کامنتی یافت نشد.")
+          lines.append("")
+          lines.append("=" * 80)
+          lines.append("TRACK CHANGES")
+          lines.append("=" * 80)
+          for i, ch in enumerate(changes, 1):
+              lines.append(f"[{i}] {ch['type'].upper()} | Author: {ch['author']} | Date: {ch['date']} | Page: {ch['page']}")
+              lines.append(f"    Text: {ch['text']}")
+              lines.append("-" * 40)
+          if not changes:
+              lines.append("هیچ تغییری (Track Changes) یافت نشد.")
           open("work/out/comments.txt", "w", encoding="utf-8").write("\n".join(lines))
 
-          json.dump({"file": dp, "count": len(comments), "comments": comments},
-                    open("work/out/comments.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+          # خروجی json
+          json.dump({
+              "file": dp, "count": len(comments), "changes_count": len(changes),
+              "comments": comments, "changes": changes
+          }, open("work/out/comments.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 
-          print(f"OK: {len(comments)} comments found")
+          # خروجی xlsx
+          try:
+              from openpyxl import Workbook
+              wb = Workbook()
+              ws = wb.active
+              ws.title = "Comments"
+              ws.append(["#", "Author", "Date", "Page", "Comment", "Quoted text"])
+              for i, c in enumerate(comments, 1):
+                  ws.append([i, c["author"], c["date"], c["page"], c["text"], c["quoted_text"][:500]])
+              ws2 = wb.create_sheet("Changes")
+              ws2.append(["#", "Type", "Author", "Date", "Page", "Text"])
+              for i, ch in enumerate(changes, 1):
+                  ws2.append([i, ch["type"], ch["author"], ch["date"], ch["page"], ch["text"]])
+              wb.save("work/out/comments.xlsx")
+              print("XLSX saved")
+          except Exception as e:
+              print("xlsx err:", e)
+
+          print(f"OK: {len(comments)} comments, {len(changes)} changes")
           PY
       - name: Build Word report
         run: |
@@ -114,10 +191,17 @@ jobs:
           doc.add_heading("Reviewer Comments Report", 0)
           doc.add_paragraph(f"File: {data['file']}")
           doc.add_paragraph(f"Total comments: {data['count']}")
+          doc.add_paragraph(f"Total changes: {data.get('changes_count', 0)}")
           for i, c in enumerate(data.get("comments", []), 1):
-              doc.add_heading(f"[{i}] {c['author']} — {c['date']}", level=2)
-              doc.add_paragraph(f"Comment: {c['text']}")
+              doc.add_heading(f"[{i}] {c['author']} — {c['date']} — Page {c.get('page')}", level=2)
+              doc.add_paragraph(f"Comment: {c['text'] or '(empty)'}")
               doc.add_paragraph(f"Quoted: {c['quoted_text']}")
+          if data.get("changes"):
+              doc.add_page_break()
+              doc.add_heading("Track Changes", level=1)
+              for i, ch in enumerate(data["changes"], 1):
+                  doc.add_heading(f"[{i}] {ch['type'].upper()} — {ch['author']} — Page {ch.get('page')}", level=2)
+                  doc.add_paragraph(f"Text: {ch['text']}")
           doc.save("work/out/comments-report.docx")
           print("DOCX saved")
           PY
