@@ -86,7 +86,7 @@ jobs:
           for c in comments:
               if not c.get("text"):
                   continue
-              prompt = f"""تو یک ویراستار متون علمی هستی. کامنت داور روی یک مقاله:
+              prompt = f'''تو یک ویراستار متون علمی هستی. کامنت داور روی یک مقاله:
 Comment: {c['text']}
 Quoted text: {c.get('quoted_text', '')[:800]}
 
@@ -94,7 +94,7 @@ Quoted text: {c.get('quoted_text', '')[:800]}
 {{"action":"replace","old":"...","new":"...","reason":"..."}}
 اگر تغییر متنی لازم نیست:
 {{"action":"none","reason":"..."}}
-فقط JSON، بدون توضیح اضافه."""
+فقط JSON، بدون توضیح اضافه.'''
               resp = ask_llm(prompt)
               m = re.search(r'\{.*\}', resp, re.DOTALL)
               if not m:
