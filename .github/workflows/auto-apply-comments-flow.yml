@@ -8,14 +8,13 @@ name: Auto Apply Reviewer Comments
       comments_json_path:
         required: false
         default: "openwebui/results/reviewer-comments/comments.json"
-        description: "Path to comments.json produced by reviewer-comments-flow"
       model:
         required: false
         default: "gemini-3.8-flash"
-        description: "Gemini model"
       output_dir:
         required: false
         default: "openwebui/results/reviewer-comments/edited"
+
 jobs:
   apply:
     runs-on: ubuntu-latest
@@ -58,7 +57,6 @@ jobs:
           if not cj.startswith("openwebui/"):
               cj = "openwebui/results/" + cj
 
-          # دانلود فایل Word و comments.json
           subprocess.run(["rclone", "copyto", f"gdrive1:{dp}", "/tmp/in.docx", "--checksum"], check=True)
           subprocess.run(["rclone", "copyto", f"gdrive1:{cj}", "/tmp/comments.json", "--checksum"], check=True)
 
@@ -68,10 +66,10 @@ jobs:
 
           keys = [k.strip() for k in os.environ.get("GEMINI_KEYS", "").splitlines() if k.strip()]
           if not keys:
-              raise SystemExit("GEMINI_API_KEYS خالی است")
+              raise SystemExit("GEMINI_API_KEYS empty")
           model = os.environ.get("MODEL", "gemini-3.8-flash")
 
-          def ask_llm(prompt: str) -> str:
+          def ask_llm(prompt):
               for key in keys:
                   url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
                   body = json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode()
@@ -81,22 +79,20 @@ jobs:
                           d = json.loads(r.read().decode())
                       return d["candidates"][0]["content"]["parts"][0]["text"]
                   except Exception as e:
-                      print("LLM key failed:", str(e)[:100])
-                      continue
+                      print("LLM key failed:", str(e)[:120])
               return ""
 
-          # برای هر کامنت، از LLM بخواه پیشنهاد جایگزینی بدهد
           proposals = []
           for c in comments:
               if not c.get("text"):
                   continue
               prompt = f"""تو یک ویراستار متون علمی هستی. کامنت داور روی یک مقاله:
 Comment: {c['text']}
-Quoted text: {c.get('quoted_text', '')[:1000]}
+Quoted text: {c.get('quoted_text', '')[:800]}
 
-اگر یک جایگزینی متنی دقیق برای اصلاح لازم است، فقط به صورت JSON برگردان:
+اگر یک جایگزینی متنی دقیق لازم است، فقط به صورت JSON برگردان:
 {{"action":"replace","old":"...","new":"...","reason":"..."}}
-اگر تغییر متنی لازم نیست (مثلاً پیشنهاد ساختاری)، برگردان:
+اگر تغییر متنی لازم نیست:
 {{"action":"none","reason":"..."}}
 فقط JSON، بدون توضیح اضافه."""
               resp = ask_llm(prompt)
@@ -112,9 +108,7 @@ Quoted text: {c.get('quoted_text', '')[:1000]}
 
           print(f"LLM proposed {len(proposals)} changes")
 
-          # اعمال تغییرات در document.xml
           W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-          NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
 
           with zipfile.ZipFile("/tmp/in.docx") as zin:
               xml_bytes = zin.read("word/document.xml")
@@ -128,7 +122,6 @@ Quoted text: {c.get('quoted_text', '')[:1000]}
                   new = (prop.get("new") or "").strip()
                   if not old or not new:
                       continue
-                  # جستجوی old در همه w:tها (تک‌تک) و جایگزینی
                   for t in root.iter(W + "t"):
                       if t.text and old in t.text:
                           t.text = t.text.replace(old, new)
