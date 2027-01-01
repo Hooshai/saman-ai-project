@@ -1,0 +1,80 @@
+name: Add API Key to webui.db
+
+"on":
+  workflow_dispatch:
+    inputs:
+      user_id:
+        description: "User ID for API key"
+        required: true
+        default: "dd02a84e-0bb6-4bbb-be39-a96c68057931"
+
+jobs:
+  add-key:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Setup rclone
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONFIG_CONTENT }}
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          python3 - << 'DEC'
+          import os, base64
+          raw = os.environ.get("RCLONE_CONF", "")
+          decoded = base64.b64decode(raw + "==" * ((4 - len(raw) % 4) % 4), validate=False).decode("utf-8", errors="ignore")
+          if "[gdrive1]" in decoded or "type = drive" in decoded:
+              open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(decoded)
+              print("DECODED_BASE64: yes")
+          else:
+              open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w", encoding="utf-8").write(raw)
+              print("RAW_PLAIN: yes")
+          DEC
+          rclone listremotes
+
+      - name: Download webui.db from Drive
+        run: |
+          mkdir -p work
+          rclone copyto "gdrive1:openwebui/webui.db" work/webui.db --progress
+          ls -la work/webui.db
+
+      - name: Add API key to webui.db
+        env:
+          USER_ID: ${{ github.event.inputs.user_id }}
+        run: |
+          python3 - << 'PY'
+          import sqlite3, uuid, secrets, time, os, sys
+          path = "work/webui.db"
+          user_id = os.environ["USER_ID"]
+          conn = sqlite3.connect(path)
+          cur = conn.cursor()
+          cur.execute("SELECT COUNT(*) FROM api_key;")
+          count = cur.fetchone()[0]
+          print("api_key rows before:", count)
+          if count > 0:
+              print("⚠️ api_key خالی نیست — کلیدهای موجود:")
+              cur.execute("SELECT id, substr(key, 1, 12), created_at FROM api_key;")
+              for row in cur.fetchall():
+                  print("  ", row)
+              print("کلید جدید اضافه نمی‌شود (برای جلوگیری از تداخل).")
+              conn.close()
+              sys.exit(0)
+          raw = secrets.token_hex(24)
+          api_key = f"sk-{raw}"
+          now = int(time.time())
+          key_id = str(uuid.uuid4())
+          cur.execute(
+              "INSERT INTO api_key (id, user_id, key, data, expires_at, last_used_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+              (key_id, user_id, api_key, None, None, None, now, now)
+          )
+          conn.commit()
+          cur.execute("SELECT COUNT(*) FROM api_key;")
+          print("api_key rows after:", cur.fetchone()[0])
+          conn.close()
+          print("API_KEY=" + api_key)
+          PY
+
+      - name: Upload webui.db back to Drive
+        run: |
+          rclone copyto work/webui.db "gdrive1:openwebui/webui.db" --progress
+          rclone ls "gdrive1:openwebui/" | grep "webui.db$"
