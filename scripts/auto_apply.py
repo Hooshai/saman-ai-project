@@ -84,10 +84,9 @@ def main():
     W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
     def normalize(s):
-        # نرمال‌سازی: حذف فاصله‌های اضافی و ZWNJ
-        s = s.replace("\u200c", " ")
-        s = re.sub(r'\s+', ' ', s)
-        return s.strip()
+        # نرمال‌سازی: حذف همه کاراکترهای فاصله (فاصله، نیم‌فاصله، عربی، ...)
+        s = re.sub(r'[\s\u200c\u200d\u200e\u200f\u00a0]+', '', s)
+        return s
 
     with zipfile.ZipFile("/tmp/in.docx") as zin:
         xml_bytes = zin.read("word/document.xml")
